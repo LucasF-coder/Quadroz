@@ -57,6 +57,9 @@ async function ensureAdminModuleLoaded() {
 // --- CORE ---
 
 function renderViews() {
+  if (state.view === 'reader' && !state.reader.currentChapterId && !state.reader.mangaId) {
+    state.view = (state.previousView && state.previousView !== 'reader') ? state.previousView : 'discover';
+  }
   const views = { discover: els.discoverView, library: els.libraryView, history: els.historyView, ranking: els.rankingView, profile: els.profileView, settings: els.settingsView, admin: els.adminView, details: els.detailsView, reader: els.readerView };
   Object.entries(views).forEach(([name, el]) => { if (el) el.classList.toggle('hidden', state.view !== name); });
   setDetailsTabVisible(state.view === 'details');
@@ -91,7 +94,14 @@ function restoreUiState() {
     if (p.rankingFilters) state.rankingFilters = { ...state.rankingFilters, ...p.rankingFilters };
     if (p.details) state.details = { ...state.details, ...p.details };
     if (p.admin) state.admin.activeTab = p.admin.activeTab;
-    state.view = p.view || 'discover';
+    const restoredView = p.view || 'discover';
+    if (restoredView === 'reader') {
+      state.view = state.details?.mangaId
+        ? 'details'
+        : ((p.previousView && p.previousView !== 'reader') ? p.previousView : 'discover');
+    } else {
+      state.view = restoredView;
+    }
   } catch {}
 }
 
@@ -130,7 +140,7 @@ function openAppDialog(options = {}) {
   els.appDialogInput.classList.toggle('hidden', mode !== 'prompt');
   els.appDialogSelect.classList.toggle('hidden', mode !== 'select');
   if (mode === 'select' && options.selectOptions) {
-    els.appDialogSelect.innerHTML = options.selectOptions.map(v => `<option value="${v}" ${v === options.defaultValue ? 'selected' : ''}>${options.selectValueToLabel ? options.selectValueToLabel(v) : v}</option>`).join('');
+    els.appDialogSelect.innerHTML = options.selectOptions.map(v => `<option value="${escapeHtml(v)}" ${v === options.defaultValue ? 'selected' : ''}>${escapeHtml(options.selectValueToLabel ? options.selectValueToLabel(v) : v)}</option>`).join('');
   }
   els.appDialogModal.classList.remove('hidden'); updateModalBodyLock();
   return new Promise((resolve) => {
@@ -550,6 +560,13 @@ async function handleRemoveLibrary(mid) {
 }
 
 async function openReaderFromDetails() {
+  if (!state.token) {
+    showToast('Faça login para ler os capítulos.');
+    els.authModal?.classList.remove('hidden');
+    updateModalBodyLock();
+    return;
+  }
+
   const { manga, chapters, selectedChapterId, selectedPage, selectedSourceId, selectedSourceName, selectedLanguage } = state.details;
   
   if (!manga) {
@@ -562,11 +579,24 @@ async function openReaderFromDetails() {
     return showToast('Select a chapter before reading.');
   }
 
+  let effectiveStartPage = Math.max(1, Number(selectedPage) || 1);
+  if (effectiveStartPage === 1 && Array.isArray(state.history) && state.history.length > 0) {
+    const selectedChap = (chapters || []).find((c) => String(c.id) === String(selectedChapterId));
+    const hist = state.history.find((h) => Number(h.mangaId) === Number(manga.id));
+    if (hist && Number(hist.pageIndex) > 1) {
+      const sameId = String(hist.chapterId) === String(selectedChapterId);
+      const sameNum = selectedChap && Number(hist.chapterNumber) === Number(selectedChap.chapterNumber || selectedChap.number);
+      if (sameId || sameNum) {
+        effectiveStartPage = Math.max(1, Number(hist.pageIndex) || 1);
+      }
+    }
+  }
+
   try {
     await viewModules.readerView.openReader({
       mangaId: manga.id, title: manga.title, coverUrl: manga.coverUrl, author: manga.author,
       publicationStatus: manga.publicationStatus, sourceId: selectedSourceId, sourceName: selectedSourceName,
-      sourceLanguage: selectedLanguage, sourceLang: manga.sourceLang, chapters, chapterId: selectedChapterId, page: selectedPage || 1
+      sourceLanguage: selectedLanguage, sourceLang: manga.sourceLang, chapters, chapterId: selectedChapterId, page: effectiveStartPage
     }, { 
       goToView, 
       persistUiState, 
@@ -613,9 +643,8 @@ async function openReaderFromHistory(historyId) {
   }
 
   state.details.selectedChapterId = String(targetChapter.id);
-  const chapterPages = Math.max(1, Number(targetChapter.pages) || 1);
   const savedPage = Math.max(1, Number(entry.pageIndex) || 1);
-  state.details.selectedPage = Math.min(savedPage, chapterPages);
+  state.details.selectedPage = savedPage;
   viewModules.detailsView.renderDetails();
   await openReaderFromDetails();
 }
@@ -710,7 +739,7 @@ async function openMangaAdminTools() {
       pollAdminDownloadJob(mid);
     }
   } catch (err) {
-    list.innerHTML = `<p class="color-danger">Error loading sources: ${err.message}</p>`;
+    list.innerHTML = `<p class="color-danger">Error loading sources: ${escapeHtml(err.message)}</p>`;
   }
 }
 
@@ -945,7 +974,7 @@ async function openMangaCategoriesModal(mangaId) {
   try {
     const data = await request(`/api/mangas/${mangaId}/categories`, { headers: authHeaders(false) });
     categoryModalState = { mangaId, selectedIds: new Set(data.categoryIds || []) };
-    els.mangaCategoriesList.innerHTML = state.categories.map(c => `<label class="category-item"><input type="checkbox" value="${c.id}" ${categoryModalState.selectedIds.has(c.id) ? 'checked' : ''} /><span>${c.name}</span></label>`).join('') || '<p>Create categories in settings.</p>';
+    els.mangaCategoriesList.innerHTML = state.categories.map(c => `<label class="category-item"><input type="checkbox" value="${Number(c.id)}" ${categoryModalState.selectedIds.has(c.id) ? 'checked' : ''} /><span>${escapeHtml(c.name)}</span></label>`).join('') || '<p>Create categories in settings.</p>';
     els.mangaCategoriesModal.classList.remove('hidden'); updateModalBodyLock();
   } catch (err) { showToast(err.message); }
 }

@@ -31,6 +31,7 @@ function createApp(options = {}) {
   } = options;
 
   const app = express();
+  app.disable('x-powered-by');
   const staticRoot = resolveStaticRoot(options.baseDir || __dirname);
   app.set('trust proxy', resolveTrustProxySetting(process.env.TRUST_PROXY));
 
@@ -77,12 +78,57 @@ function createApp(options = {}) {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    );
     next();
   });
 
   if (enforceIpBan) {
     app.use('/api', enforceIpBan);
   }
+
+  // Anti-scraping & anti-hotlink protection on /api
+  const SCRAPER_UA_REGEX = /(tachiyomi|mihon|kotatsu|aniyomi|keiyoushi|paperback|aidoku|scrapy|python-requests|python-urllib|aiohttp|httpx|go-http-client|okhttp|dalvik|wget|libwww-perl|apache-httpclient|node-fetch|undici|axios\/|^curl\/|headlesschrome|phantomjs|slimerjs)/i;
+  app.use('/api', (req, res, next) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    if (req.path === '/health') return next();
+
+    const ua = String(req.headers['user-agent'] || '').trim();
+    if (!ua || SCRAPER_UA_REGEX.test(ua)) {
+      return res.status(403).json({ error: 'Acesso automatizado não permitido.' });
+    }
+
+    const isProtectedMediaOrReader =
+      req.path.startsWith('/suwayomi-image')
+      || req.path.startsWith('/image-proxy')
+      || req.path.startsWith('/local-page')
+      || req.path.startsWith('/chapters/');
+
+    if (isProtectedMediaOrReader) {
+      const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+      if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        return res.status(403).json({ error: 'Hotlink bloqueado.' });
+      }
+
+      const expectedHost = String(req.get('host') || '').trim().toLowerCase();
+      const checkHeaderHost = (headerValue) => {
+        if (!headerValue || !expectedHost) return true;
+        try {
+          return new URL(headerValue).host.toLowerCase() === expectedHost;
+        } catch {
+          return false;
+        }
+      };
+
+      if (!checkHeaderHost(req.headers.origin) || !checkHeaderHost(req.headers.referer)) {
+        return res.status(403).json({ error: 'Origem não autorizada.' });
+      }
+    }
+
+    return next();
+  });
 
   app.use(
     express.static(staticRoot, {

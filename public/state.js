@@ -1,5 +1,5 @@
 export const FALLBACK_COVER = '/placeholder-cover.svg';
-export const ASSET_VERSION = '20261213-02';
+export const ASSET_VERSION = '20261213-09';
 export const UI_STATE_STORAGE_KEY = 'quadroz_ui_state_v1';
 export const LEGACY_UI_STATE_STORAGE_KEY = 'mangahub_ui_state_v2';
 export const TOKEN_STORAGE_KEY = 'quadroz_token';

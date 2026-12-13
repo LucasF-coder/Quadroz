@@ -1,3 +1,15 @@
+const rateLimit = require('express-rate-limit');
+
+const EMAIL_FORMAT_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60_000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Muitas tentativas de cadastro. Tente novamente mais tarde.' }
+});
+
 function registerAuthRoutes(app, deps = {}) {
   const {
     db,
@@ -19,7 +31,7 @@ function registerAuthRoutes(app, deps = {}) {
     getUserPreferredLanguage
   } = deps;
 
-  app.post('/api/auth/register', async (req, res) => {
+  app.post('/api/auth/register', registerLimiter, async (req, res) => {
     let { username, email, password } = req.body || {};
 
     username = String(username || '').replace(/[^a-zA-Z0-9 ]/g, '').trim().substring(0, 30);
@@ -32,15 +44,19 @@ function registerAuthRoutes(app, deps = {}) {
       return res.status(400).json({ error: 'Preencha username, email e senha.' });
     }
 
+    const normalizedEmail = String(email).trim().toLowerCase();
+    if (!EMAIL_FORMAT_REGEX.test(normalizedEmail) || normalizedEmail.length > 254) {
+      return res.status(400).json({ error: 'Informe um endereço de e-mail válido.' });
+    }
+
     if (password.length < 8 || !/[a-z]/i.test(password) || !/\d/.test(password)) {
       return res.status(400).json({ error: 'Password must be at least 8 characters long, with letters and numbers.' });
     }
 
-    const normalizedEmail = String(email).trim().toLowerCase();
     const normalizedUsername = String(username).trim();
 
     const existing = db
-      .prepare('SELECT id FROM users WHERE email = ? OR username = ?')
+      .prepare('SELECT id FROM users WHERE lower(email) = ? OR lower(username) = lower(?)')
       .get(normalizedEmail, normalizedUsername);
     if (existing) {
       return res.status(409).json({ error: 'Email or username already registered.' });
@@ -103,6 +119,11 @@ function registerAuthRoutes(app, deps = {}) {
     if (!valid) {
       registerAuthFailure(attemptKey, now);
       return res.status(401).json({ error: 'Invalid credentials.' });
+    }
+
+    const isBanned = db.prepare('SELECT 1 FROM banned_users WHERE user_id = ? LIMIT 1').get(userRow.id);
+    if (isBanned) {
+      return res.status(403).json({ error: 'Sua conta foi banida por um administrador.' });
     }
 
     clearAuthFailures(attemptKey);

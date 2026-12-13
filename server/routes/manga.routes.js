@@ -1,6 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const dns = require('dns');
+const rateLimit = require('express-rate-limit');
 const sharp = require('sharp');
 
 function registerMangaRoutes(app, deps = {}) {
@@ -67,6 +69,8 @@ function registerMangaRoutes(app, deps = {}) {
     normalizeExternalImageUrl,
     isLocalOrPrivateHost,
     buildImageProxyUrl,
+    signImageProxyPath,
+    verifyImageProxySignature,
     normalizeSourceMetadata,
     addMangaToLibrary,
     saveReadingHistory,
@@ -85,6 +89,38 @@ function registerMangaRoutes(app, deps = {}) {
   const mangaCoverCache = new Map();
   const gapDiscoveryCooldown = new Map();
   const GAP_DISCOVERY_COOLDOWN_MS = 30 * 60_000;
+
+  const catalogLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 45,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Muitas requisições ao catálogo. Aguarde 1 minuto.' }
+  });
+
+  const chaptersListLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Muitas requisições de capítulos. Aguarde 1 minuto.' }
+  });
+
+  const chapterPagesLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 25,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Muitas requisições de páginas. Aguarde 1 minuto.' }
+  });
+
+  const imageProxyLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 140,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Limite de carregamento de imagens atingido. Aguarde alguns segundos.' }
+  });
 
   const detectChapterNumberGaps = (chapters = []) => {
     const intNums = Array.from(
@@ -1161,7 +1197,7 @@ function registerMangaRoutes(app, deps = {}) {
     downloadedAt
   });
 
-app.get('/api/mangas', attachOptionalUser, async (req, res) => {
+app.get('/api/mangas', catalogLimiter, attachOptionalUser, async (req, res) => {
   const search = String(req.query.search || '').trim();
   const hasSearch = search.length >= 2;
   const genre = getGenreFilterValue(req.query);
@@ -1611,7 +1647,7 @@ app.get('/api/mangas/:id', attachOptionalUser, (req, res) => {
   return res.json({ manga });
 });
 
-app.get('/api/mangas/:id/chapters', attachOptionalUser, async (req, res) => {
+app.get('/api/mangas/:id/chapters', chaptersListLimiter, attachOptionalUser, async (req, res) => {
   const mangaId = Number(req.params.id);
   if (!Number.isInteger(mangaId)) {
     return res.status(400).json({ error: 'Invalid ID.' });
@@ -3616,7 +3652,7 @@ const discoverLiveFallbackChapters = async ({
     .filter((id) => !excludeChapterIds.includes(id));
 };
 
-app.get('/api/chapters/:chapterId/pages', attachOptionalUser, async (req, res) => {
+app.get('/api/chapters/:chapterId/pages', requireAuth, chapterPagesLimiter, async (req, res) => {
   const chapterId = String(req.params.chapterId || '').trim();
   const requestedOffset = Math.max(0, Number(req.query.offset) || 0);
   const requestedLimit = Number(req.query.limit);
@@ -3706,7 +3742,7 @@ app.get('/api/chapters/:chapterId/pages', attachOptionalUser, async (req, res) =
         const sourceUrl = normalizeSuwayomiImageUrl(page?.url || '');
         const mapped = {
           index: offset + index + 1,
-          url: sourceUrl ? `/api/suwayomi-image?url=${encodeURIComponent(sourceUrl)}` : ''
+          url: sourceUrl ? signImageProxyPath('/api/suwayomi-image', sourceUrl) : ''
         };
         if (!minimalPayload) {
           mapped.fileName = `page-${mapped.index}`;
@@ -3784,7 +3820,29 @@ app.get('/api/chapters/:chapterId/pages', attachOptionalUser, async (req, res) =
   });
 });
 
-  const serveOptimizedProxyImage = async (req, res, { imageUrl, timeoutMs, defaultCacheControl, cdnCacheControl, defaultMaxWidth }) => {
+  const assertSafeExternalUrl = async (rawUrl) => {
+    const normalized = normalizeExternalImageUrl(rawUrl);
+    if (!normalized) {
+      const err = new Error('Invalid external image URL.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const parsed = new URL(normalized);
+    if (isLocalOrPrivateHost(parsed.hostname)) {
+      const err = new Error('Host blocked for security.');
+      err.statusCode = 403;
+      throw err;
+    }
+    const records = await dns.promises.lookup(parsed.hostname, { all: true }).catch(() => []);
+    if (!records.length || records.some((rec) => isLocalOrPrivateHost(rec.address))) {
+      const err = new Error('Host blocked for security.');
+      err.statusCode = 403;
+      throw err;
+    }
+    return normalized;
+  };
+
+  const serveOptimizedProxyImage = async (req, res, { imageUrl, timeoutMs, defaultCacheControl, cdnCacheControl, defaultMaxWidth, enforceExternalHostCheck = false }) => {
     const acceptsWebp = PROXY_WEBP_ENABLED && /\bimage\/webp\b/i.test(String(req.headers.accept || ''));
     const requestedWidthRaw = Number(req.query.w);
     const requestedWidth = Number.isInteger(requestedWidthRaw) && requestedWidthRaw >= 120 && requestedWidthRaw <= 2400
@@ -3821,13 +3879,31 @@ app.get('/api/chapters/:chapterId/pages', attachOptionalUser, async (req, res) =
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
       let response;
       try {
-        response = await fetch(imageUrl, {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'Quadroz/1.0',
-            Accept: acceptedFormats
+        let currentUrl = imageUrl;
+        for (let hop = 0; hop <= 3; hop += 1) {
+          if (enforceExternalHostCheck) {
+            currentUrl = await assertSafeExternalUrl(currentUrl);
           }
-        });
+          response = await fetch(currentUrl, {
+            signal: controller.signal,
+            redirect: enforceExternalHostCheck ? 'manual' : 'follow',
+            headers: {
+              'User-Agent': 'Quadroz/1.0',
+              Accept: acceptedFormats
+            }
+          });
+          if (enforceExternalHostCheck && response.status >= 300 && response.status < 400) {
+            const loc = response.headers.get('location');
+            if (!loc || hop === 3) {
+              const err = new Error('Too many or invalid redirects.');
+              err.statusCode = 502;
+              throw err;
+            }
+            currentUrl = new URL(loc, currentUrl).toString();
+            continue;
+          }
+          break;
+        }
       } finally {
         clearTimeout(timeout);
       }
@@ -3919,11 +3995,15 @@ app.get('/api/chapters/:chapterId/pages', attachOptionalUser, async (req, res) =
     return res.send(result.buffer);
   };
 
-app.get('/api/image-proxy', async (req, res) => {
+app.get('/api/image-proxy', imageProxyLimiter, async (req, res) => {
   try {
     const imageUrl = normalizeExternalImageUrl(req.query.url);
     if (!imageUrl) {
       return res.status(400).json({ error: 'Invalid url parameter.' });
+    }
+
+    if (!verifyImageProxySignature('/api/image-proxy', imageUrl, req.query.exp, req.query.sig)) {
+      return res.status(403).json({ error: 'Assinatura de imagem inválida ou expirada.' });
     }
 
     const parsed = new URL(imageUrl);
@@ -3934,9 +4014,10 @@ app.get('/api/image-proxy', async (req, res) => {
     return await serveOptimizedProxyImage(req, res, {
       imageUrl,
       timeoutMs: 15_000,
-      defaultCacheControl: 'public, max-age=604800, s-maxage=2592000, stale-while-revalidate=86400',
-      cdnCacheControl: 'public, max-age=2592000, stale-while-revalidate=604800',
-      defaultMaxWidth: PROXY_IMAGE_MAX_WIDTH
+      defaultCacheControl: 'private, max-age=1800',
+      cdnCacheControl: '',
+      defaultMaxWidth: PROXY_IMAGE_MAX_WIDTH,
+      enforceExternalHostCheck: true
     });
   } catch (error) {
     if (String(req.query.fallback || '').trim().toLowerCase() === 'cover') {
@@ -3948,17 +4029,21 @@ app.get('/api/image-proxy', async (req, res) => {
   }
 });
 
-app.get('/api/suwayomi-image', async (req, res) => {
+app.get('/api/suwayomi-image', imageProxyLimiter, async (req, res) => {
   try {
     const imageUrl = normalizeSuwayomiImageUrl(req.query.url);
     if (!imageUrl) {
       return res.status(400).json({ error: 'Invalid Suwayomi image URL.' });
     }
 
+    if (!verifyImageProxySignature('/api/suwayomi-image', imageUrl, req.query.exp, req.query.sig)) {
+      return res.status(403).json({ error: 'Assinatura de imagem inválida ou expirada.' });
+    }
+
     return await serveOptimizedProxyImage(req, res, {
       imageUrl,
       timeoutMs: 12_000,
-      defaultCacheControl: 'public, max-age=1800, s-maxage=7200, stale-while-revalidate=14400',
+      defaultCacheControl: 'private, max-age=1800',
       cdnCacheControl: '',
       defaultMaxWidth: PROXY_IMAGE_MAX_WIDTH
     });

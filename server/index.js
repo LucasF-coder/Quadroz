@@ -1,5 +1,6 @@
 require('dotenv').config();
 const path = require('path');
+const crypto = require('crypto');
 const { Readable } = require('stream');
 const { spawn } = require('child_process');
 const rateLimit = require('express-rate-limit');
@@ -258,6 +259,8 @@ const { app, staticRoot: STATIC_ROOT } = createApp({
     isLocalOrPrivateHost,
     fetchJson,
     buildImageProxyUrl,
+    signImageProxyPath,
+    verifyImageProxySignature,
     normalizeSourceMetadata,
     addMangaToLibrary,
     saveReadingHistory,
@@ -1422,6 +1425,48 @@ function normalizeExternalImageUrl(value) {
   }
 }
 
+const IMAGE_PROXY_SIGN_TTL_SECONDS = Math.max(300, Number(process.env.IMAGE_PROXY_SIGN_TTL_SECONDS) || 1500);
+const IMAGE_PROXY_SIGN_KEY = crypto
+  .createHash('sha256')
+  .update(`quadroz-img-sig:v1:${process.env.IMAGE_SIGN_SECRET || process.env.JWT_SECRET || ''}`)
+  .digest();
+
+function signImageProxyPath(endpoint, normalizedUrl, ttlSeconds = IMAGE_PROXY_SIGN_TTL_SECONDS) {
+  const safeEndpoint = String(endpoint || '').trim();
+  const safeUrl = String(normalizedUrl || '').trim();
+  if (!safeEndpoint || !safeUrl) return '';
+  const exp = Math.floor(Date.now() / 1000) + Math.max(60, Number(ttlSeconds) || IMAGE_PROXY_SIGN_TTL_SECONDS);
+  const sig = crypto
+    .createHmac('sha256', IMAGE_PROXY_SIGN_KEY)
+    .update(`${safeEndpoint}|${safeUrl}|${exp}`)
+    .digest('hex')
+    .slice(0, 32);
+  return `${safeEndpoint}?url=${encodeURIComponent(safeUrl)}&exp=${exp}&sig=${sig}`;
+}
+
+function verifyImageProxySignature(endpoint, normalizedUrl, expRaw, sigRaw) {
+  const safeEndpoint = String(endpoint || '').trim();
+  const safeUrl = String(normalizedUrl || '').trim();
+  const exp = Number(expRaw);
+  const sig = String(sigRaw || '').trim();
+  if (!safeEndpoint || !safeUrl || !Number.isFinite(exp) || !/^[a-f0-9]{32}$/i.test(sig)) {
+    return false;
+  }
+  if (exp < Math.floor(Date.now() / 1000)) {
+    return false;
+  }
+  const expected = crypto
+    .createHmac('sha256', IMAGE_PROXY_SIGN_KEY)
+    .update(`${safeEndpoint}|${safeUrl}|${exp}`)
+    .digest('hex')
+    .slice(0, 32);
+  try {
+    return crypto.timingSafeEqual(Buffer.from(sig.toLowerCase(), 'utf8'), Buffer.from(expected, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
 function buildImageProxyUrl(value) {
   const normalized = normalizeExternalImageUrl(value);
   if (!normalized) return '';
@@ -1437,34 +1482,51 @@ function buildImageProxyUrl(value) {
       && parsed.protocol === base.protocol
       && parsedPort === basePort;
     if (sameOrigin || localhostPair) {
-      return `/api/suwayomi-image?url=${encodeURIComponent(normalized)}`;
+      return signImageProxyPath('/api/suwayomi-image', normalized);
     }
   } catch {
     return '';
   }
-  return `/api/image-proxy?url=${encodeURIComponent(normalized)}`;
+  return signImageProxyPath('/api/image-proxy', normalized);
 }
 
 function isLocalOrPrivateHost(hostname) {
-  const host = String(hostname || '').trim().toLowerCase();
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) return true;
 
-  // Allow localhost/private IPs if specifically configured in environment
-  const allowed = [
-    process.env.SUWAYOMI_BASE,
-    process.env.MANGADEX_BASE
-  ].filter(Boolean).map(url => {
-    try { return new URL(url).hostname.toLowerCase(); } catch { return null; }
-  });
+  if (
+    host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || host === '::1'
+    || host === '0:0:0:0:0:0:0:1'
+    || host === '::'
+    || host === '0.0.0.0'
+  ) {
+    return true;
+  }
 
-  if (allowed.includes(host)) return false;
+  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
+  if (host.startsWith('::ffff:')) {
+    const mapped = host.slice(7);
+    if (mapped.includes('.')) {
+      return isLocalOrPrivateHost(mapped);
+    }
+    return true;
+  }
 
-  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true;
+  // IPv6 private/link-local/ULA ranges (fc00::/7, fe80::/10)
+  if (host.includes(':')) {
+    if (/^(fc|fd|fe[89ab])[0-9a-f]{0,2}:/i.test(host)) return true;
+    return false;
+  }
 
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
     const parts = host.split('.').map((part) => Number(part));
     if (parts.length !== 4 || parts.some((item) => !Number.isInteger(item) || item < 0 || item > 255)) return true;
-    if (parts[0] === 10 || parts[0] === 127) return true;
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
     if (parts[0] === 169 && parts[1] === 254) return true;
     if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
     if (parts[0] === 192 && parts[1] === 168) return true;
@@ -3361,8 +3423,8 @@ app.get('/api/admin/sources/:sourceId/remote-search', requireAuth, requireOwner,
           //thumbnailUrl do Suwayomi é um caminho local, usar proxy se necessário
           let coverUrl = item.thumbnailUrl || '';
           if (coverUrl.startsWith('/')) {
-            //Converter URL local do Suwayomi para usar o image-proxy
-            coverUrl = `/api/image-proxy?url=${encodeURIComponent(`${SUWAYOMI_BASE}${coverUrl}`)}`;
+            // Converter URL local do Suwayomi para proxy assinado
+            coverUrl = buildImageProxyUrl(`${SUWAYOMI_BASE}${coverUrl}`);
           }
           return {
             id: mId,

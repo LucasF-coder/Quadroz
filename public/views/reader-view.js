@@ -255,6 +255,7 @@ const READER_PREFS_STORAGE_KEY = 'quadroz_reader_prefs_v1';
 const MIN_READER_ZOOM = 1;
 const MAX_READER_ZOOM = 4;
 const DOUBLE_TAP_ZOOM = 2.2;
+let suppressPageObserverUntil = 0;
 
 function loadReaderPrefs() {
   try {
@@ -341,8 +342,13 @@ export function applyReaderTransform({ animate = false } = {}) {
     const wraps = els.readerCanvas?.querySelectorAll('.reader-chapter-wrap') || [];
     const widthPct = Math.round(zoom * 100);
     wraps.forEach((wrap) => {
-      wrap.style.width = zoom > 1.01 ? `${widthPct}%` : '';
-      wrap.style.maxWidth = zoom > 1.01 ? 'none' : '';
+      if (zoom > 1.01) {
+        wrap.style.setProperty('width', `${widthPct}%`, 'important');
+        wrap.style.setProperty('max-width', 'none', 'important');
+      } else {
+        wrap.style.removeProperty('width');
+        wrap.style.removeProperty('max-width');
+      }
     });
     if (els.readerCanvas) {
       els.readerCanvas.classList.toggle('scroll-zoomed', zoom > 1.01);
@@ -382,17 +388,53 @@ export function setReaderZoom(nextZoom, { focalClientX = null, focalClientY = nu
 
   if (state.reader.mode === 'scroll') {
     const canvas = els.readerCanvas;
-    if (canvas && prevZoom !== clampedZoom) {
+    if (canvas && Math.abs(prevZoom - clampedZoom) > 0.001) {
       const rect = canvas.getBoundingClientRect();
-      const fx = focalClientX !== null ? focalClientX - rect.left : rect.width / 2;
-      const fy = focalClientY !== null ? focalClientY - rect.top : rect.height / 2;
-      const ratio = clampedZoom / prevZoom;
-      const targetScrollLeft = (canvas.scrollLeft + fx) * ratio - fx;
-      const targetScrollTop = (canvas.scrollTop + fy) * ratio - fy;
+      const fx = focalClientX !== null ? focalClientX : (rect.left + rect.width / 2);
+      const fy = focalClientY !== null ? focalClientY : (rect.top + rect.height / 2);
+
+      // Anchor to the exact .reader-scroll-item currently under (fx, fy)
+      const items = Array.from(canvas.querySelectorAll('.reader-scroll-item'));
+      let anchorEl = null;
+      let bestDist = Infinity;
+      for (const item of items) {
+        const ir = item.getBoundingClientRect();
+        if (ir.height <= 0) continue;
+        if (fy >= ir.top && fy <= ir.bottom) {
+          anchorEl = item;
+          break;
+        }
+        const dist = Math.min(Math.abs(fy - ir.top), Math.abs(fy - ir.bottom));
+        if (dist < bestDist) {
+          bestDist = dist;
+          anchorEl = item;
+        }
+      }
+
+      let relX = 0.5;
+      let relY = 0;
+      if (anchorEl) {
+        const ir = anchorEl.getBoundingClientRect();
+        relX = ir.width > 0 ? Math.max(0, Math.min(1, (fx - ir.left) / ir.width)) : 0.5;
+        relY = ir.height > 0 ? Math.max(0, Math.min(1, (fy - ir.top) / ir.height)) : 0;
+      }
+
+      suppressPageObserverUntil = Date.now() + 500;
       state.reader.zoom = clampedZoom;
       applyReaderTransform({ animate: false });
-      canvas.scrollLeft = Math.max(0, targetScrollLeft);
-      canvas.scrollTop = Math.max(0, targetScrollTop);
+
+      if (anchorEl && anchorEl.isConnected) {
+        const restoreAnchor = () => {
+          if (!anchorEl.isConnected) return;
+          const newIr = anchorEl.getBoundingClientRect();
+          const currentPointX = newIr.left + relX * newIr.width;
+          const currentPointY = newIr.top + relY * newIr.height;
+          canvas.scrollLeft = Math.max(0, canvas.scrollLeft + (currentPointX - fx));
+          canvas.scrollTop = Math.max(0, canvas.scrollTop + (currentPointY - fy));
+        };
+        restoreAnchor();
+        requestAnimationFrame(restoreAnchor);
+      }
       return;
     }
     state.reader.zoom = clampedZoom;
@@ -454,7 +496,7 @@ export function toggleReaderDirection() {
   state.reader.direction = state.reader.direction === 'rtl' ? 'ltr' : 'rtl';
   saveReaderPrefs();
   if (els.readerDirectionBtn) {
-    els.readerDirectionBtn.textContent = state.reader.direction === 'rtl' ? 'Dir: Dir → Esq (Mangá)' : 'Dir: Esq → Dir';
+    els.readerDirectionBtn.textContent = state.reader.direction === 'rtl' ? 'Dir: Dir→Esq' : 'Dir: Esq→Dir';
   }
   showToast(state.reader.direction === 'rtl' ? 'Leitura: Direita → Esquerda (Mangá)' : 'Leitura: Esquerda → Direita');
 }
@@ -536,7 +578,7 @@ export function renderReaderOverlay() {
     els.readerModeSelect.value = state.reader.mode || 'paged';
   }
   if (els.readerDirectionBtn) {
-    els.readerDirectionBtn.textContent = state.reader.direction === 'rtl' ? 'Dir: Dir → Esq (Mangá)' : 'Dir: Esq → Dir';
+    els.readerDirectionBtn.textContent = state.reader.direction === 'rtl' ? 'Dir: Dir→Esq' : 'Dir: Esq→Dir';
   }
   applyReaderFitClass();
   updateReaderZoomUI();
@@ -631,6 +673,7 @@ function initScrollObservers() {
   if (firstPageObserver) firstPageObserver.disconnect();
 
   pageObserver = new IntersectionObserver((entries) => {
+    if (Date.now() < suppressPageObserverUntil) return;
     const visibleEntries = entries
       .filter((entry) => entry.isIntersecting && entry.intersectionRatio > 0)
       .sort((a, b) => {
@@ -732,11 +775,47 @@ export function renderReaderContent() {
 
     applyReaderTransform({ animate: false });
 
-    if (state.reader.currentPage >= 1) {
-      setTimeout(() => {
-        const el = document.getElementById(`p${state.reader.currentChapterId}-${state.reader.currentPage}`);
-        if (el) el.scrollIntoView();
-      }, 150);
+    if (state.reader.currentPage > 1) {
+      const targetPage = Number(state.reader.currentPage);
+      const targetChapterId = String(state.reader.currentChapterId);
+      const targetEl = document.getElementById(`p${targetChapterId}-${targetPage}`);
+      if (targetEl) {
+        suppressPageObserverUntil = Date.now() + 2200;
+
+        // Eager-load target page and neighboring pages immediately
+        for (let idx = Math.max(1, targetPage - 2); idx <= targetPage + 2; idx += 1) {
+          const nearImg = document.querySelector(`#p${targetChapterId}-${idx} img[data-src]`);
+          if (nearImg && nearImg.dataset.src && nearImg.src !== nearImg.dataset.src) {
+            nearImg.src = nearImg.dataset.src;
+          }
+        }
+
+        let userInteracted = false;
+        const stopAnchoring = () => { userInteracted = true; };
+        els.readerCanvas?.addEventListener('touchstart', stopAnchoring, { passive: true, once: true });
+        els.readerCanvas?.addEventListener('wheel', stopAnchoring, { passive: true, once: true });
+
+        const scrollToTarget = () => {
+          if (userInteracted || !targetEl.isConnected) return;
+          targetEl.scrollIntoView({ behavior: 'auto', block: 'start' });
+        };
+
+        // Re-anchor as images above targetPage finish loading
+        const allItems = Array.from(els.readerCanvas?.querySelectorAll('.reader-scroll-item') || []);
+        for (const item of allItems) {
+          if (Number(item.dataset.index) <= targetPage) {
+            const img = item.querySelector('img');
+            if (img && !img.complete) {
+              img.addEventListener('load', scrollToTarget, { once: true });
+            }
+          }
+        }
+
+        requestAnimationFrame(scrollToTarget);
+        setTimeout(scrollToTarget, 150);
+        setTimeout(scrollToTarget, 500);
+        setTimeout(scrollToTarget, 1100);
+      }
     }
   } else {
     els.readerCanvas.classList.remove('scroll-mode', 'scroll-zoomed', 'reader-paged-sliced');
@@ -898,7 +977,6 @@ function appendChapterContent(chapterId, pages, prepend = false) {
   const chapterWrap = document.createElement('div');
   chapterWrap.className = 'reader-chapter-wrap';
   chapterWrap.dataset.chapterId = chapterId;
-  chapterWrap.style.cssText = 'width:100%!important;max-width:100%!important;display:block!important;box-sizing:border-box!important;';
   
   const chapterHeader = document.createElement('div');
   chapterHeader.className = 'reader-chapter-divider';
@@ -974,7 +1052,6 @@ async function prependChapterContent(chapterId) {
     const chapterWrap = document.createElement('div');
     chapterWrap.className = 'reader-chapter-wrap';
     chapterWrap.dataset.chapterId = chapterId;
-    chapterWrap.style.cssText = 'width:100%!important;max-width:100%!important;display:block!important;box-sizing:border-box!important;';
     const chapterHeader = document.createElement('div');
     chapterHeader.className = 'reader-chapter-divider';
     const chapterInfo = state.reader.chapters.find(c => String(c.id) === String(chapterId));
@@ -997,6 +1074,54 @@ async function prependChapterContent(chapterId) {
   }
 }
 
+function syncAdjacentSliceSlots(img, maxOffset) {
+  const s = state.reader._pageSlice;
+  if (!s || !img) return;
+  const track = els.readerCanvas?.querySelector('.reader-paged-track');
+  if (!track) return;
+
+  const isRtl = state.reader.direction === 'rtl';
+  const prevSlot = track.querySelector(isRtl ? '.slot-right' : '.slot-left');
+  const nextSlot = track.querySelector(isRtl ? '.slot-left' : '.slot-right');
+  const pages = state.reader.pages || [];
+  const currentIdx = pages.findIndex(i => Number(i.index) === Number(state.reader.currentPage));
+  const prevPageObj = currentIdx > 0 ? pages[currentIdx - 1] : null;
+  const nextPageObj = currentIdx >= 0 && currentIdx < pages.length - 1 ? pages[currentIdx + 1] : null;
+  const currentSrc = img.currentSrc || img.src || '';
+
+  const renderSliceInSlot = (slot, targetSlice) => {
+    if (!slot) return;
+    const targetRatio = s.totalSlices > 1
+      ? Math.min(1, Math.max(0, targetSlice / (s.totalSlices - 1)))
+      : 0;
+    const targetOffsetY = Math.round(targetRatio * maxOffset);
+    slot.innerHTML = `
+      <div class="reader-single-wrap reader-sliced">
+        <img class="reader-single-page" src="${currentSrc}" draggable="false" style="transition:none;transform:${targetOffsetY > 0 ? `translateY(-${targetOffsetY}px)` : 'none'}" />
+      </div>
+    `;
+  };
+
+  const renderPageInSlot = (slot, pageObj) => {
+    if (!slot) return;
+    slot.innerHTML = pageObj
+      ? `<img class="reader-adjacent-page" src="${pageObj.url}" draggable="false" />`
+      : '';
+  };
+
+  if (s.totalSlices > 1 && s.slice > 0) {
+    renderSliceInSlot(prevSlot, s.slice - 1);
+  } else {
+    renderPageInSlot(prevSlot, prevPageObj);
+  }
+
+  if (s.totalSlices > 1 && s.slice < s.totalSlices - 1) {
+    renderSliceInSlot(nextSlot, s.slice + 1);
+  } else {
+    renderPageInSlot(nextSlot, nextPageObj);
+  }
+}
+
 // Slicing de paginas longas no modo paged
 function updateSlicePosition() {
   const s = state.reader._pageSlice;
@@ -1016,6 +1141,9 @@ function updateSlicePosition() {
   img.style.transform = offsetY > 0 ? `translateY(-${offsetY}px)` : '';
   img.closest('.reader-single-wrap')?.classList.toggle('reader-zoomed', scale > 1);
   if (indicator && s.totalSlices > 1) indicator.textContent = `${s.slice + 1}/${s.totalSlices}`;
+  if (scale <= 1.01 && s.totalSlices > 1) {
+    syncAdjacentSliceSlots(img, maxOffset);
+  }
 }
 
 function updateSliceIndicator() {
@@ -1047,11 +1175,12 @@ async function loadReaderPagesThrough(chapterId, targetPage) {
   return state.reader.pages.some((page) => Number(page.index) === Number(targetPage));
 }
 
+let isTurningPage = false;
+
 export async function goToNextPage() {
-  if (clickTimer) return;
-  clickTimer = setTimeout(async () => {
-    clickTimer = null;
-    
+  if (isTurningPage) return;
+  isTurningPage = true;
+  try {
     // Modo paged com slices: avanca slice antes de trocar pagina
     const s = state.reader._pageSlice;
     if (state.reader.mode === 'paged' && s && s.totalSlices > 1 && s.slice < s.totalSlices - 1) {
@@ -1060,7 +1189,7 @@ export async function goToNextPage() {
       updateSliceIndicator();
       return;
     }
-    
+
     const total = state.reader.totalPages || state.reader.pages.length;
     if (state.reader.currentPage < total) {
       const nextPage = state.reader.currentPage + 1;
@@ -1072,8 +1201,10 @@ export async function goToNextPage() {
         }
       }
       state.reader.currentPage = nextPage;
-      if (state.reader.mode === 'paged') { state.reader._pageSlice = null; renderReaderContent(); }
-      else {
+      if (state.reader.mode === 'paged') {
+        state.reader._pageSlice = null;
+        renderReaderContent();
+      } else {
         const el = document.getElementById(`p${state.reader.currentChapterId}-${state.reader.currentPage}`);
         if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
@@ -1087,21 +1218,22 @@ export async function goToNextPage() {
           if (nextElem) nextElem.scrollIntoView({ behavior: 'smooth', block: 'start' });
           else await changeReaderChapter(nextId, 1, true);
         } else {
-          showToast('Loading next chapter...');
+          showToast('Carregando próximo capítulo...');
           await changeReaderChapter(nextId, 1);
         }
       } else {
-        showToast('End of manga. There is no next chapter.');
+        showToast('Fim do mangá. Não há próximo capítulo.');
       }
     }
-  }, 30);
+  } finally {
+    isTurningPage = false;
+  }
 }
 
 export async function goToPreviousPage() {
-  if (clickTimer) return;
-  clickTimer = setTimeout(async () => {
-    clickTimer = null;
-    
+  if (isTurningPage) return;
+  isTurningPage = true;
+  try {
     // Modo paged com slices: volta slice antes de trocar pagina
     const s = state.reader._pageSlice;
     if (state.reader.mode === 'paged' && s && s.totalSlices > 1 && s.slice > 0) {
@@ -1115,8 +1247,7 @@ export async function goToPreviousPage() {
       if (state.reader.mode === 'paged') {
         state.reader._pageSlice = { pageIndex: state.reader.currentPage, slice: 'last', totalSlices: 0, maxOffset: 0 };
         renderReaderContent();
-      }
-      else {
+      } else {
         const el = document.getElementById(`p${state.reader.currentChapterId}-${state.reader.currentPage}`);
         if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
@@ -1136,7 +1267,9 @@ export async function goToPreviousPage() {
         }
       }
     }
-  }, 30);
+  } finally {
+    isTurningPage = false;
+  }
 }
 
 export function handleReaderClick() {
@@ -1147,8 +1280,14 @@ export function handleReaderClick() {
   }, 250);
 }
 
+let lastDoubleTapExecAt = 0;
+
 // Double-tap / double-click zoom no local clicado (paged e scroll)
 export function handleReaderDoubleTap(e) {
+  const now = Date.now();
+  if (now - lastDoubleTapExecAt < 180) return;
+  lastDoubleTapExecAt = now;
+
   const currentZoom = Number(state.reader.zoom) || 1;
   const clientX = typeof e?.clientX === 'number' ? e.clientX : null;
   const clientY = typeof e?.clientY === 'number' ? e.clientY : null;
@@ -1220,27 +1359,36 @@ export function initReaderInteractions() {
 
     const goNext = dx < 0 ? !isRtl : isRtl;
     const targetOffset = dx < 0 ? -vw : vw;
+    const startPage = state.reader.currentPage;
+    const startChapterId = state.reader.currentChapterId;
+    const startSlice = state.reader._pageSlice?.slice ?? 0;
     isAnimatingSwipe = true;
     setTrackOffset(targetOffset, { animate: true });
 
     setTimeout(async () => {
-      isAnimatingSwipe = false;
-      if (goNext) {
-        await goToNextPage();
-      } else {
-        await goToPreviousPage();
-      }
-      // If we hit chapter/manga boundary and didn't re-render, snap track back
-      const track = canvas.querySelector('.reader-paged-track');
-      if (track && track.style.transform) {
-        setTrackOffset(0, { animate: true });
+      try {
+        if (goNext) {
+          await goToNextPage();
+        } else {
+          await goToPreviousPage();
+        }
+        const samePage = state.reader.currentPage === startPage && String(state.reader.currentChapterId) === String(startChapterId);
+        const sliceChanged = samePage && (state.reader._pageSlice?.slice ?? 0) !== startSlice;
+        if (sliceChanged) {
+          // Seamless swap: incoming slice matches new current slice, reset track without animation
+          setTrackOffset(0, { animate: false });
+        } else if (samePage) {
+          setTrackOffset(0, { animate: true });
+        }
+      } finally {
+        isAnimatingSwipe = false;
       }
     }, 220);
   };
 
   const handleSingleOrDoubleTap = (clientX, clientY) => {
     const now = Date.now();
-    const isDoubleTap = (now - lastTapTime) < 280 && Math.hypot(clientX - lastTapX, clientY - lastTapY) < 34;
+    const isDoubleTap = (now - lastTapTime) < 340 && Math.hypot(clientX - lastTapX, clientY - lastTapY) < 56;
     if (isDoubleTap) {
       clearTimeout(singleTapTimer);
       singleTapTimer = null;
@@ -1254,7 +1402,7 @@ export function initReaderInteractions() {
       singleTapTimer = setTimeout(() => {
         singleTapTimer = null;
         triggerZoneTap(clientX);
-      }, 220);
+      }, 270);
     }
   };
 
@@ -1286,10 +1434,12 @@ export function initReaderInteractions() {
     if (e.target.closest('a,button,select,option,input,textarea')) return;
 
     if (e.touches.length === 2) {
+      if (e.cancelable) e.preventDefault();
       clearTimeout(singleTapTimer);
       singleTapTimer = null;
       touchMode = 'pinch';
       touchMoved = true;
+      canvas.classList.add('reader-pinching');
       setTrackOffset(0, { animate: false });
       pinchStartDist = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
       pinchStartZoom = Number(state.reader.zoom) || 1;
@@ -1309,7 +1459,7 @@ export function initReaderInteractions() {
       const zoom = Number(state.reader.zoom) || 1;
       touchMode = (state.reader.mode === 'paged' && zoom > 1.05) ? 'pan' : 'tap-or-swipe';
     }
-  }, { passive: true });
+  }, { passive: false });
 
   canvas.addEventListener('touchmove', (e) => {
     if (isAnimatingSwipe) return;
@@ -1337,20 +1487,25 @@ export function initReaderInteractions() {
     const t = e.touches[0];
     const dxTotal = t.clientX - touchStartX;
     const dyTotal = t.clientY - touchStartY;
-    if (Math.hypot(dxTotal, dyTotal) > 8) {
+    const distTotal = Math.hypot(dxTotal, dyTotal);
+    if (distTotal > 18) {
       touchMoved = true;
     }
 
     if (touchMode === 'pan' && state.reader.mode === 'paged' && (Number(state.reader.zoom) || 1) > 1.05) {
-      if (e.cancelable) e.preventDefault();
-      const dx = t.clientX - touchLastX;
-      const dy = t.clientY - touchLastY;
-      state.reader.panX = (Number(state.reader.panX) || 0) + dx;
-      state.reader.panY = (Number(state.reader.panY) || 0) + dy;
-      applyReaderTransform({ animate: false });
+      if (distTotal > 6) {
+        touchMoved = true;
+        if (e.cancelable) e.preventDefault();
+        const dx = t.clientX - touchLastX;
+        const dy = t.clientY - touchLastY;
+        state.reader.panX = (Number(state.reader.panX) || 0) + dx;
+        state.reader.panY = (Number(state.reader.panY) || 0) + dy;
+        applyReaderTransform({ animate: false });
+      }
     } else if (touchMode === 'tap-or-swipe' && state.reader.mode === 'paged' && (Number(state.reader.zoom) || 1) <= 1.05) {
-      if (Math.abs(dxTotal) > 10 && Math.abs(dxTotal) > Math.abs(dyTotal) * 1.15) {
+      if (Math.abs(dxTotal) > 16 && Math.abs(dxTotal) > Math.abs(dyTotal) * 1.15) {
         touchMode = 'swipe';
+        touchMoved = true;
         if (e.cancelable) e.preventDefault();
         setTrackOffset(dxTotal, { animate: false });
       }
@@ -1367,6 +1522,7 @@ export function initReaderInteractions() {
     if (touchMode === 'pinch') {
       if (e.touches.length < 2) {
         touchMode = 'none';
+        canvas.classList.remove('reader-pinching');
         if ((Number(state.reader.zoom) || 1) < 1.06) {
           resetReaderZoom({ animate: true });
         }
@@ -1410,6 +1566,7 @@ export function initReaderInteractions() {
   }, { passive: true });
 
   canvas.addEventListener('touchcancel', () => {
+    canvas.classList.remove('reader-pinching');
     if (touchMode === 'swipe') setTrackOffset(0, { animate: true });
     touchMode = 'none';
   }, { passive: true });
@@ -1434,8 +1591,6 @@ export function initReaderInteractions() {
     mouseStartTime = Date.now();
     mouseLastX = e.clientX;
     mouseLastY = e.clientY;
-    canvas.classList.add('reader-dragging');
-    e.preventDefault();
   });
 
   window.addEventListener('mousemove', (e) => {
@@ -1444,10 +1599,11 @@ export function initReaderInteractions() {
     const dy = e.clientY - mouseLastY;
     const dxTotal = e.clientX - mouseStartX;
     const dyTotal = e.clientY - mouseStartY;
-    if (Math.hypot(dxTotal, dyTotal) > 6) {
+    if (!mouseDragging && Math.hypot(dxTotal, dyTotal) > 10) {
       mouseDragging = true;
+      canvas.classList.add('reader-dragging');
     }
-    if (mouseMode === 'pan') {
+    if (mouseDragging && mouseMode === 'pan') {
       if (state.reader.mode === 'scroll') {
         canvas.scrollLeft -= dx;
         canvas.scrollTop -= dy;
@@ -1486,18 +1642,22 @@ export function initReaderInteractions() {
   canvas.addEventListener('click', (e) => {
     if (suppressNextClick) return;
     if (e.target.closest('a,button,select,option,input,textarea')) return;
-    clearTimeout(singleTapTimer);
-    const clickX = e.clientX;
-    singleTapTimer = setTimeout(() => {
+    if (e.detail >= 2) {
+      clearTimeout(singleTapTimer);
       singleTapTimer = null;
-      triggerZoneTap(clickX);
-    }, 200);
+      lastTapTime = 0;
+      handleReaderDoubleTap(e);
+      return;
+    }
+    handleSingleOrDoubleTap(e.clientX, e.clientY);
   });
 
   canvas.addEventListener('dblclick', (e) => {
+    if (suppressNextClick) return;
     if (e.target.closest('a,button,select,option,input,textarea')) return;
     clearTimeout(singleTapTimer);
     singleTapTimer = null;
+    lastTapTime = 0;
     handleReaderDoubleTap(e);
   });
 
