@@ -1,5 +1,5 @@
 export const FALLBACK_COVER = '/placeholder-cover.svg';
-export const ASSET_VERSION = '20260422-06';
+export const ASSET_VERSION = '20261213-02';
 export const UI_STATE_STORAGE_KEY = 'quadroz_ui_state_v1';
 export const LEGACY_UI_STATE_STORAGE_KEY = 'mangahub_ui_state_v2';
 export const TOKEN_STORAGE_KEY = 'quadroz_token';
@@ -19,7 +19,7 @@ export const getDefaultLibraryAdvancedFilters = () => ({
   excludeCategories: [],
   sources: [],
   strictInclude: false,
-  strictExclude: false
+  strictExclude: false,
 });
 
 export const state = {
@@ -30,6 +30,7 @@ export const state = {
     '',
   authPersistence: localStorage.getItem(TOKEN_STORAGE_KEY) ? 'local' : sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY) ? 'session' : 'local',
   user: null,
+  profile: null,
   genres: [],
   categories: [],
   mangas: [],
@@ -37,6 +38,12 @@ export const state = {
   history: [],
   commentsHistory: [],
   myFeedback: [],
+  notifications: {
+    items: [],
+    unreadCount: 0,
+    lastSyncedAt: null,
+    activeTab: 'all'
+  },
   recommendations: [],
   recommendationsMeta: {
     generatedAt: null,
@@ -120,6 +127,11 @@ export const state = {
     totalPages: 0,
     currentPage: 1,
     mode: 'paged',
+    fitMode: 'contain',
+    direction: 'ltr',
+    zoom: 1,
+    panX: 0,
+    panY: 0,
     showOverlay: false,
     commentsOpen: false,
     isLoadingNextChapter: false,
@@ -170,6 +182,16 @@ export const state = {
       blockedCount: 0,
       downSources: []
     },
+    loadErrors: [],
+    catalog: {
+      search: '',
+      offset: 0,
+      limit: 50,
+      total: 0,
+      mangas: []
+    },
+    duplicateGroups: [],
+    duplicateGroupsLoaded: false,
     allSuwayomiSources: [],
     enabledSources: [],
     selectedRemoteSourceId: '',
@@ -193,12 +215,15 @@ export const els = {
   showRegister: document.getElementById('showRegister'),
   userName: document.getElementById('userName'),
   logoutBtn: document.getElementById('logoutBtn'),
+  notificationsBellBtn: document.getElementById('notificationsBellBtn'),
+  notificationsBadge: document.getElementById('notificationsBadge'),
   mainTabs: document.getElementById('mainTabs'),
 
   discoverView: document.getElementById('discoverView'),
   libraryView: document.getElementById('libraryView'),
   historyView: document.getElementById('historyView'),
   rankingView: document.getElementById('rankingView'),
+  profileView: document.getElementById('profileView'),
   settingsView: document.getElementById('settingsView'),
   adminView: document.getElementById('adminView'),
   detailsView: document.getElementById('detailsView'),
@@ -228,6 +253,11 @@ export const els = {
   libraryFiltersClearBtn: document.getElementById('libraryFiltersClearBtn'),
   libraryFiltersCloseBtn: document.getElementById('libraryFiltersCloseBtn'),
   libraryFiltersCancelBtn: document.getElementById('libraryFiltersCancelBtn'),
+  notificationsModal: document.getElementById('notificationsModal'),
+  notificationsCloseBtn: document.getElementById('notificationsCloseBtn'),
+  notificationsList: document.getElementById('notificationsList'),
+  notificationsMarkReadBtn: document.getElementById('notificationsMarkReadBtn'),
+  notificationsClearAllBtn: document.getElementById('notificationsClearAllBtn'),
 
   rankingGenreFilter: document.getElementById('rankingGenreFilter'),
   rankingStatusFilter: document.getElementById('rankingStatusFilter'),
@@ -257,15 +287,23 @@ export const els = {
   settingsCommentsHistoryList: document.getElementById('settingsCommentsHistoryList'),
 
   adminStats: document.getElementById('adminStats'),
+  adminSystemHealth: document.getElementById('adminSystemHealth'),
+  adminLoadErrors: document.getElementById('adminLoadErrors'),
   adminSubTabs: document.getElementById('adminSubTabs'),
   adminRunSyncBtn: document.getElementById('adminRunSyncBtn'),
   adminRefreshSyncStatusBtn: document.getElementById('adminRefreshSyncStatusBtn'),
   adminSyncStatus: document.getElementById('adminSyncStatus'),
   adminCatalogHealth: document.getElementById('adminCatalogHealth'),
+  adminCatalogSearch: document.getElementById('adminCatalogSearch'),
+  adminCatalogList: document.getElementById('adminCatalogList'),
+  adminCatalogPagination: document.getElementById('adminCatalogPagination'),
+  adminDuplicateGroups: document.getElementById('adminDuplicateGroups'),
   adminReportsList: document.getElementById('adminReportsList'),
   adminFeedbackList: document.getElementById('adminFeedbackList'),
   adminCommentsList: document.getElementById('adminCommentsList'),
   adminUsersList: document.getElementById('adminUsersList'),
+  adminUsersSearch: document.getElementById('adminUsersSearch'),
+  adminUsersSummary: document.getElementById('adminUsersSummary'),
   adminBannedMangasList: document.getElementById('adminBannedMangasList'),
   adminAllSourcesList: document.getElementById('adminAllSourcesList'),
   adminEnabledSourcesList: document.getElementById('adminEnabledSourcesList'),
@@ -296,8 +334,7 @@ export const els = {
   detailsOpenReaderBtn: document.getElementById('detailsOpenReaderBtn'),
   detailsSourceSelect: document.getElementById('detailsSourceSelect'),
   detailsLanguageFilter: document.getElementById('detailsLanguageFilter'),
-  detailsChapterSelect: document.getElementById('detailsChapterSelect'),
-  detailsPageSelect: document.getElementById('detailsPageSelect'),
+  detailsChapterList: document.getElementById('detailsChapterList'),
   detailsChapterInfo: document.getElementById('detailsChapterInfo'),
 
   readerCanvas: document.getElementById('readerCanvas'),
@@ -305,12 +342,24 @@ export const els = {
   readerTapCenter: document.getElementById('readerTapCenter'),
   readerTapRight: document.getElementById('readerTapRight'),
   readerOverlay: document.getElementById('readerOverlay'),
+  readerBottomBar: document.getElementById('readerBottomBar'),
+  readerFloatingBadge: document.getElementById('readerFloatingBadge'),
   readerTitle: document.getElementById('readerTitle'),
   readerSubtitle: document.getElementById('readerSubtitle'),
   readerBackBtn: document.getElementById('readerBackBtn'),
+  readerFullscreenBtn: document.getElementById('readerFullscreenBtn'),
   readerCommentsBtn: document.getElementById('readerCommentsBtn'),
   readerBookmarkBtn: document.getElementById('readerBookmarkBtn'),
   readerModeSelect: document.getElementById('readerModeSelect'),
+  readerFitSelect: document.getElementById('readerFitSelect'),
+  readerDirectionBtn: document.getElementById('readerDirectionBtn'),
+  readerZoomOutBtn: document.getElementById('readerZoomOutBtn'),
+  readerZoomResetBtn: document.getElementById('readerZoomResetBtn'),
+  readerZoomInBtn: document.getElementById('readerZoomInBtn'),
+  readerPageSlider: document.getElementById('readerPageSlider'),
+  readerScrubberLabel: document.getElementById('readerScrubberLabel'),
+  readerPrevChapterBtn: document.getElementById('readerPrevChapterBtn'),
+  readerNextChapterBtn: document.getElementById('readerNextChapterBtn'),
   readerChapterSelect: document.getElementById('readerChapterSelect'),
   readerPageSelect: document.getElementById('readerPageSelect'),
   readerSaveProgress: document.getElementById('readerSaveProgress'),
@@ -335,6 +384,10 @@ export const els = {
   mangaCategoriesCloseBtn: document.getElementById('mangaCategoriesCloseBtn'),
 
   mangaAdminToolsModal: document.getElementById('mangaAdminToolsModal'),
+  mangaAdminToolsSubtitle: document.getElementById('mangaAdminToolsSubtitle'),
+  adminMangaRenameInput: document.getElementById('adminMangaRenameInput'),
+  mangaAdminDownloadBtn: document.getElementById('mangaAdminDownloadBtn'),
+  mangaAdminDeleteDownloadBtn: document.getElementById('mangaAdminDeleteDownloadBtn'),
 
   appDialogModal: document.getElementById('appDialogModal'),
   appDialogTitle: document.getElementById('appDialogTitle'),

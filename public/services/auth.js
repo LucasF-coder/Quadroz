@@ -1,5 +1,37 @@
 import { state, els, TOKEN_STORAGE_KEY, LEGACY_TOKEN_STORAGE_KEY, SESSION_TOKEN_STORAGE_KEY } from '../state.js';
 
+const ADMIN_ELEMENT_IDS = [
+  'adminTab', 'adminView',
+  'detailsConfigBtn',
+  'mangaAdminToolsModal', 'adminRemoteSourceModal'
+];
+
+const removedAdminElements = new Map();
+
+function removeAdminElementsFromDom() {
+  for (const id of ADMIN_ELEMENT_IDS) {
+    const el = els[id];
+    if (!el || !el.parentNode || removedAdminElements.has(id)) continue;
+    removedAdminElements.set(id, { el, parent: el.parentNode, nextSibling: el.nextSibling });
+    el.remove();
+  }
+}
+
+function restoreAdminElementsToDom() {
+  if (removedAdminElements.size === 0) return;
+  for (const [id, { el, parent, nextSibling }] of removedAdminElements) {
+    if (!el || !parent) continue;
+    try {
+      if (nextSibling && nextSibling.parentNode === parent) {
+        parent.insertBefore(el, nextSibling);
+      } else {
+        parent.appendChild(el);
+      }
+    } catch { /* element may have been re-added elsewhere */ }
+  }
+  removedAdminElements.clear();
+}
+
 export function setAdminTabVisible(visible) {
   if (els.adminTab) els.adminTab.classList.toggle('hidden', !visible);
 }
@@ -21,8 +53,16 @@ export function renderAuthState() {
 
   if (loggedIn) {
     els.userName.textContent = state.user.username;
-    setAdminTabVisible(Boolean(state.user?.isAdmin));
+    const isAdmin = Boolean(state.user?.isAdmin);
+    if (isAdmin) {
+      restoreAdminElementsToDom();
+      setAdminTabVisible(true);
+    } else {
+      removeAdminElementsFromDom();
+      setAdminTabVisible(false);
+    }
   } else {
+    removeAdminElementsFromDom();
     setAdminTabVisible(false);
   }
 }

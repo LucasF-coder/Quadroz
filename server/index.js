@@ -1,27 +1,38 @@
 require('dotenv').config();
-const fs = require('fs');
 const path = require('path');
 const { Readable } = require('stream');
 const { spawn } = require('child_process');
-const express = require('express');
-const compression = require('compression');
 const rateLimit = require('express-rate-limit');
 const bcrypt = require('bcryptjs');
+const { sanitize } = require('./utils/security');
+const {
+  normalizeLanguageCode,
+  parseBooleanLike,
+  normalizeIpAddress,
+  normalizeGenreToken
+} = require('./utils/normalize');
 
 const globalLimiter = rateLimit({
   windowMs: 60_000,
   max: 300,
-  message: { error: 'Muitas requisições. Tente novamente em 1 minuto.' }
+  message: { error: 'Too many requests. Try again in 1 minute.' }
 });
 
 const { db, initDb } = require('./db');
 const { signToken } = require('./auth');
-const { requireAuth, attachOptionalUser } = require('./middleware');
+const { requireAuth, attachOptionalUser, requireAdmin } = require('./middleware');
 const { startDailySyncScheduler, runSync, getSyncStatus, stopSync } = require('./scheduler');
-const { createTtlCache } = require('./services/cache');
+const { createApp } = require('./app');
+const { createCacheService } = require('./services/cache.service');
+const { createSuwayomiService } = require('./services/suwayomi.service');
+const { createSecurityMiddleware } = require('./middlewares/security.middleware');
+const { createMangaRepository } = require('./repositories/manga.repository');
+const { createMangaService } = require('./services/manga.service');
+const { registerAuthRoutes } = require('./routes/auth.routes');
+const { registerMangaRoutes } = require('./routes/manga.routes');
+const { registerProfileRoutes, buildAvatarUrl } = require('./routes/profile.routes');
 const { health } = require('./controllers/health-controller');
 
-const app = express();
 const PORT = process.env.PORT || 3000;
 const PROFILE_LANGUAGES = new Set(['pt-br', 'en', 'es']);
 const REPORT_STATUSES = new Set(['open', 'in_review', 'resolved', 'dismissed']);
@@ -30,14 +41,26 @@ const SUWAYOMI_BASE = String(process.env.SUWAYOMI_BASE || 'http://127.0.0.1:4567
 const SUWAYOMI_API_BASE = `${SUWAYOMI_BASE}/api/v1`;
 const SUWAYOMI_PT_LANGS = new Set(['pt', 'pt-br', 'pt_br']);
 const SUPPORTED_DETAIL_LANGUAGES = new Set(['pt-br', 'en', 'es']);
-const SUWAYOMI_SEARCH_MAX_SOURCES = Math.max(4, Number(process.env.SUWAYOMI_SEARCH_MAX_SOURCES) || 20);
+const SUWAYOMI_SEARCH_MAX_SOURCES = Math.max(4, Number(process.env.SUWAYOMI_SEARCH_MAX_SOURCES) || 12);
 const SUWAYOMI_SEARCH_CONCURRENCY = Math.max(2, Number(process.env.SUWAYOMI_SEARCH_CONCURRENCY) || 6);
 const SUWAYOMI_DETAIL_SEARCH_DEFAULT_CANDIDATES = Math.max(2, Number(process.env.SUWAYOMI_DETAIL_SEARCH_DEFAULT_CANDIDATES) || 4);
 const SUWAYOMI_DETAIL_SEARCH_EXPANDED_CANDIDATES = Math.max(
   SUWAYOMI_DETAIL_SEARCH_DEFAULT_CANDIDATES,
   Number(process.env.SUWAYOMI_DETAIL_SEARCH_EXPANDED_CANDIDATES) || 8
 );
-const SUWAYOMI_NSFW_SOURCE_KEYWORDS = ['3hentai', 'hentai', 'doujin', 'nsfw', 'adult', 'porn', 'r18', 'luscious'];
+const SUWAYOMI_NSFW_SOURCE_KEYWORDS = [
+  '3hentai', 'hentai', 'doujin', 'nsfw', 'adult', 'porn', 'r18', 'r-18',
+  'luscious', 'ecchi', 'smut', 'erotic', 'yaoi', 'yuri'
+];
+const NSFW_MARKER_REGEX = /[♀♂◊]/;
+const NSFW_EXTRA_GENRE_TOKENS = [
+  'ahegao', 'areolae', 'big ass', 'big breasts', 'big penis', 'breast feeding',
+  'cervix penetration', 'defloration', 'dilf', 'double vaginal', 'feminization',
+  'ffm threesome', 'mmf threesome', 'gokkun', 'impregnation', 'nakadashi',
+  'phone sex', 'prostitution', 'rimjob', 'schoolgirl uniform', 'sex toys',
+  'shemale', 'dickgirl', 'squirting', 'x ray', 'tomgirl', 'armpit sex',
+  'anal intercourse', 'mind break', 'mind control'
+];
 const ENABLE_MANGADEX_FALLBACK = String(process.env.ENABLE_MANGADEX_FALLBACK || '0').trim() === '1';
 const CHAPTER_PAGES_CACHE_TTL_MS = Math.max(2 * 60 * 1000, Number(process.env.CHAPTER_PAGES_CACHE_TTL_MS) || 15 * 60 * 1000);
 const MANGA_CHAPTERS_RESPONSE_CACHE_TTL_MS = Math.max(
@@ -50,86 +73,216 @@ const AUTH_ATTEMPT_LOCK_MS = Math.max(60_000, Number(process.env.AUTH_ATTEMPT_LO
 const SOURCE_DOWN_BLOCK_HOURS = Math.max(1, Number(process.env.SOURCE_DOWN_BLOCK_HOURS) || 6);
 const SOURCE_HEALTH_REFRESH_TTL_MS = Math.max(60_000, Number(process.env.SOURCE_HEALTH_REFRESH_TTL_MS) || 5 * 60 * 1000);
 const SOURCE_HEALTH_DOWN_LIST_LIMIT = Math.max(5, Number(process.env.SOURCE_HEALTH_DOWN_LIST_LIMIT) || 80);
-const authAttemptStore = new Map();
-const defaultStaticRoot = path.join(__dirname, '..', 'public');
-const configuredStaticRoot = process.env.STATIC_DIR
-  ? path.resolve(__dirname, '..', process.env.STATIC_DIR, 'public')
-  : defaultStaticRoot;
-const STATIC_ROOT = fs.existsSync(configuredStaticRoot) ? configuredStaticRoot : defaultStaticRoot;
-const externalJsonCache = createTtlCache({
-  ttlMs: 2 * 60 * 1000,
-  maxEntries: 700
+const SOURCE_CHAPTER_PROBE_MAX_MANGAS = Math.max(
+  1,
+  Math.min(20, Number(process.env.SOURCE_CHAPTER_PROBE_MAX_MANGAS) || 8)
+);
+const {
+  externalJsonCache,
+  chapterPagesCache,
+  suwayomiSourcesCache,
+  mangaChaptersResponseCache
+} = createCacheService({
+  chapterPagesTtlMs: CHAPTER_PAGES_CACHE_TTL_MS,
+  mangaChaptersResponseTtlMs: MANGA_CHAPTERS_RESPONSE_CACHE_TTL_MS
 });
-const chapterPagesCache = createTtlCache({
-  ttlMs: CHAPTER_PAGES_CACHE_TTL_MS,
-  maxEntries: 1500
-});
-const suwayomiSourcesCache = createTtlCache({
-  ttlMs: 5 * 60 * 1000,
-  maxEntries: 20
-});
-const mangaChaptersResponseCache = createTtlCache({
-  ttlMs: MANGA_CHAPTERS_RESPONSE_CACHE_TTL_MS,
-  maxEntries: 900
-});
-let sourceHealthLastRefreshAt = 0;
 
-function getExtensionSourceNsfwFlag(sourceId, lang = 'all') {
-  const rows = db.prepare(`
-    SELECT is_nsfw FROM extension_sources
-    WHERE source_id = ? AND lang = ?
-    LIMIT 1
-  `).all(String(sourceId), String(lang));
-  return rows[0]?.is_nsfw === 1;
+function invalidateMangaChaptersCache(mangaId = null) {
+  if (mangaId) {
+    // Invalida apenas entradas específicas se possível (o cache usa chaves complexas manga:ID:...)
+    // Por simplicidade e segurança, limpamos tudo ou filtramos as chaves.
+    mangaChaptersResponseCache.clear();
+  } else {
+    mangaChaptersResponseCache.clear();
+  }
+}
+
+let sourceHealthLastRefreshAt = 0;
+const {
+  enforceIpBan,
+  getAuthAttemptState,
+  registerAuthFailure,
+  clearAuthFailures,
+  pruneAuthAttempts
+} = createSecurityMiddleware({
+  db,
+  getRequestIp: (req) => getRequestIp(req),
+  authAttemptWindowMs: AUTH_ATTEMPT_WINDOW_MS,
+  authAttemptMaxFailures: AUTH_ATTEMPT_MAX_FAILURES,
+  authAttemptLockMs: AUTH_ATTEMPT_LOCK_MS
+});
+const mangaRepository = createMangaRepository(db);
+const {
+  fetchSuwayomiJson,
+  fetchSuwayomiSources,
+  searchSuwayomiCatalog,
+  fetchSuwayomiPopularBySource,
+  fetchSuwayomiLatestBySource,
+  fetchSuwayomiMangaChapters,
+  fetchSuwayomiChapterPages
+} = createSuwayomiService({
+  SUWAYOMI_API_BASE,
+  SUWAYOMI_SEARCH_MAX_SOURCES,
+  SUWAYOMI_SEARCH_CONCURRENCY,
+  fetchJson,
+  suwayomiSourcesCache,
+  buildSuwayomiUrl,
+  shouldIncludeSuwayomiSourceByLanguage,
+  normalizeSuwayomiSource,
+  runTasksWithConcurrency,
+  formatSuwayomiManga,
+  formatSuwayomiChapter,
+  cacheSuwayomiChapterRef,
+  readCachedSuwayomiChapterRef,
+  db
+});
+const {
+  upsertSuwayomiManga,
+  serializeMangaRow,
+  dedupeMangaItems,
+  buildRecommendedMangas
+} = createMangaService({
+  mangaRepository,
+  parseCategoriesString,
+  buildImageProxyUrl,
+  normalizeMangaTitleKey,
+  normalizeGenreToken,
+  areEquivalentByGenreAndDescription,
+  normalizeExternalImageUrl,
+  normalizeStatusLabel,
+  normalizeTesteSourceLanguage,
+  isNsfwCategoryName,
+  extractAlternativeTitlesFromRawPayload,
+  saveMangaAliases,
+  getUserNsfwProtection,
+  buildSavedCatalogWhereParts,
+  buildChapterReadySourceExistsClause,
+  buildExcludedBannedMangasClause,
+  getNsfwBlockedGenres,
+  appendLanguageFilter
+  });
+
+function purgeMangadexData() {
+  db.prepare("DELETE FROM enabled_sources WHERE source_id = 'mangadex' OR provider = 'mangadex'").run();
+  db.prepare("DELETE FROM manga_origins WHERE source_url LIKE '%mangadex.org%'").run();
+  db.prepare("DELETE FROM manga_source_cache WHERE provider = 'mangadex'").run();
+  db.prepare("DELETE FROM manga_chapters_cache WHERE source_key LIKE 'md:%'").run();
+  db.prepare("DELETE FROM source_health WHERE source_url LIKE '%mangadex.org%'").run();
 }
 
 initDb();
+purgeMangadexData();
 
-app.use(globalLimiter);
-app.use(express.json());
-app.use(
-  compression({
-    threshold: 1024,
-    filter: (req, res) => {
-      if (req.path.startsWith('/api/image-proxy') || req.path.startsWith('/api/suwayomi-image')) return false;
-      return compression.filter(req, res);
-    }
-  })
-);
-app.use((_req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
-  next();
+const { app, staticRoot: STATIC_ROOT } = createApp({
+  globalLimiter,
+  enforceIpBan,
+  onAuthorizedRequestSeen: async (req) => {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return;
+    try {
+      const user = require('./auth').verifyToken(token);
+      if (user?.userId) {
+        db.prepare('UPDATE users SET last_seen_at = datetime("now") WHERE id = ?').run(user.userId);
+      }
+    } catch {}
+  },
+  registerRoutes: (application, routeDeps) => {
+    registerAuthRoutes(application, routeDeps);
+    registerMangaRoutes(application, routeDeps);
+    registerProfileRoutes(application, routeDeps);
+  },
+  routeDeps: {
+    db,
+    buildAvatarUrl,
+    bcrypt,
+    signToken,
+    Readable,
+    requireAuth,
+    attachOptionalUser,
+    getGenreFilterValue,
+    getUserPreferredLanguage,
+    getUserNsfwProtection,
+    refreshSuwayomiSourceHealthSnapshot,
+    buildSavedCatalogWhereParts,
+    buildExcludedBannedMangasClause,
+    getNsfwBlockedGenres,
+    appendCategoryFilter,
+    appendStatusFilter,
+    appendLanguageFilter,
+    scoreSearchCandidate,
+    searchSuwayomiLiveAndImport,
+    dedupeMangaItems,
+    serializeMangaRow,
+    buildRecommendedMangas,
+    isMangaBanned,
+    parseCategoriesString,
+    isNsfwCategoryName,
+    normalizeDetailLanguage,
+    SUPPORTED_DETAIL_LANGUAGES,
+    normalizeProfileLanguage,
+    normalizeTesteSourceLanguage,
+    normalizeMangaTitleKey,
+    mapProfileLanguageToTesteLanguage,
+    SUWAYOMI_BASE,
+    fetchSuwayomiJson,
+    fetchSuwayomiSources,
+    mangaChaptersResponseCache,
+    extractAlternativeTitlesFromDescription,
+    buildSearchTermsWithAliases,
+    getMangaAliases,
+    saveMangaAliases,
+    fetchTesteSourcesMap,
+    getBlockedSourceUrlSet,
+    SUWAYOMI_DETAIL_SEARCH_EXPANDED_CANDIDATES,
+    SUWAYOMI_DETAIL_SEARCH_DEFAULT_CANDIDATES,
+    readCachedMangaSourceEntries,
+    getMangaOrigins,
+    scoreSource,
+    fetchTesteJson,
+    markSourceAsDown,
+    normalizeSourceUrl,
+    markSourceAsUp,
+    hasNsfwKeyword,
+    readCachedMangaChapters,
+    upsertMangaChaptersCache,
+    cacheSuwayomiChapterRef,
+    normalizeChapterNumber,
+    upsertMangaSourceCacheEntry,
+    upsertMangaOrigin,
+    MANGA_CHAPTERS_RESPONSE_CACHE_TTL_MS,
+    decodeSuwayomiChapterId,
+    chapterPagesCache,
+    CHAPTER_PAGES_CACHE_TTL_MS,
+    normalizeSuwayomiImageUrl,
+    normalizeExternalImageUrl,
+    isLocalOrPrivateHost,
+    fetchJson,
+    buildImageProxyUrl,
+    normalizeSourceMetadata,
+    addMangaToLibrary,
+    saveReadingHistory,
+    normalizeLanguageCode,
+    serializeChapterCommentRow,
+    normalizeCommentBody,
+    normalizeReportReason,
+    normalizeLongText,
+    isUserAdmin,
+    normalizeReportTargetType,
+    normalizeFeedbackCategory,
+    normalizeLanguageForTranslation,
+    getRequestIp,
+    PROFILE_LANGUAGES,
+    normalizeIpAddress,
+    ensureUserPreference,
+    serializeUserRow,
+    getAuthAttemptKey,
+    getAuthAttemptState,
+    registerAuthFailure,
+    clearAuthFailures,
+    touchUserLastIp,
+    getUserById
+  }
 });
-app.use('/api', enforceIpBan);
-app.use(
-  express.static(STATIC_ROOT, {
-    etag: true,
-    maxAge: '1d',
-    setHeaders: (res, filePath) => {
-      if (filePath.endsWith('.html')) {
-        res.setHeader('Cache-Control', 'no-cache');
-        return;
-      }
-
-      if (filePath.endsWith('.js')) {
-        res.setHeader('Cache-Control', 'no-cache');
-        return;
-      }
-
-      if (filePath.endsWith('.css')) {
-        res.setHeader('Cache-Control', 'no-cache');
-        return;
-      }
-
-      if (/\.(js|svg|png|jpe?g|webp|avif|woff2?)$/i.test(filePath)) {
-        res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
-      }
-    }
-  })
-);
 
 async function fetchJson(url, options = {}) {
   const cacheKey = String(options.cacheKey || '').trim();
@@ -166,25 +319,6 @@ async function fetchJson(url, options = {}) {
   return externalJsonCache.wrap(cacheKey, runFetch, ttlMs);
 }
 
-function normalizeLanguageCode(value, fallback = '') {
-  const normalized = String(value || '').trim().toLowerCase();
-  if (/^[a-z]{2}(-[a-z]{2})?$/.test(normalized)) {
-    return normalized;
-  }
-  return fallback;
-}
-
-function parseBooleanLike(value, fallback = false) {
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'number') return value > 0;
-
-  const normalized = String(value || '').trim().toLowerCase();
-  if (!normalized) return Boolean(fallback);
-  if (['1', 'true', 'yes', 'y', 'on'].includes(normalized)) return true;
-  if (['0', 'false', 'no', 'n', 'off'].includes(normalized)) return false;
-  return Boolean(fallback);
-}
-
 function normalizeProfileLanguage(value, fallback = 'pt-br') {
   const normalized = normalizeLanguageCode(value, '');
   if (normalized === 'es' || normalized === 'es-la' || normalized === 'es-419') return 'es';
@@ -204,18 +338,6 @@ function normalizeDetailLanguage(value, fallback = 'pt-br') {
   return fallback;
 }
 
-function normalizeIpAddress(value) {
-  const raw = String(value || '').trim();
-  if (!raw) return '';
-  const first = raw.split(',')[0].trim();
-  if (!first) return '';
-  if (first.startsWith('::ffff:')) {
-    return first.slice(7);
-  }
-  if (first === '::1') return '127.0.0.1';
-  return first;
-}
-
 function getRequestIp(req) {
   const xForwardedFor = req.headers['x-forwarded-for'];
   if (Array.isArray(xForwardedFor) && xForwardedFor.length > 0) {
@@ -233,26 +355,6 @@ function getRequestIp(req) {
   return normalizeIpAddress(req.ip || req.socket?.remoteAddress || '');
 }
 
-function pruneAuthAttempts(now = Date.now()) {
-  for (const [key, value] of authAttemptStore.entries()) {
-    if (!value || typeof value !== 'object') {
-      authAttemptStore.delete(key);
-      continue;
-    }
-
-    const failedAt = Array.isArray(value.failedAt) ? value.failedAt : [];
-    const active = failedAt.filter((timestamp) => now - Number(timestamp || 0) <= AUTH_ATTEMPT_WINDOW_MS);
-    const lockedUntil = Number(value.lockedUntil || 0);
-    if (active.length === 0 && lockedUntil <= now) {
-      authAttemptStore.delete(key);
-      continue;
-    }
-
-    value.failedAt = active;
-    authAttemptStore.set(key, value);
-  }
-}
-
 function getAuthAttemptKey(ip, email = '') {
   const normalizedIp = normalizeIpAddress(ip) || 'unknown-ip';
   const normalizedEmail = String(email || '').trim().toLowerCase();
@@ -260,61 +362,10 @@ function getAuthAttemptKey(ip, email = '') {
   return `ip:${normalizedIp}|email:${normalizedEmail}`;
 }
 
-function getAuthAttemptState(key, now = Date.now()) {
-  pruneAuthAttempts(now);
-  const existing = authAttemptStore.get(key);
-  if (!existing) {
-    return {
-      failedAt: [],
-      lockedUntil: 0
-    };
-  }
-
-  const filtered = Array.isArray(existing.failedAt)
-    ? existing.failedAt.filter((timestamp) => now - Number(timestamp || 0) <= AUTH_ATTEMPT_WINDOW_MS)
-    : [];
-
-  return {
-    failedAt: filtered,
-    lockedUntil: Number(existing.lockedUntil || 0)
-  };
-}
-
-function registerAuthFailure(key, now = Date.now()) {
-  const state = getAuthAttemptState(key, now);
-  state.failedAt.push(now);
-  if (state.failedAt.length >= AUTH_ATTEMPT_MAX_FAILURES) {
-    state.lockedUntil = now + AUTH_ATTEMPT_LOCK_MS;
-    state.failedAt = [];
-  }
-  authAttemptStore.set(key, state);
-  return state;
-}
-
-function clearAuthFailures(key) {
-  authAttemptStore.delete(key);
-}
-
 function touchUserLastIp(userId, ip) {
   const normalized = normalizeIpAddress(ip);
   if (!Number.isInteger(Number(userId)) || !normalized) return;
   db.prepare('UPDATE users SET last_ip = ? WHERE id = ?').run(normalized, userId);
-}
-
-function enforceIpBan(req, res, next) {
-  const clientIp = getRequestIp(req);
-  req.clientIp = clientIp;
-
-  if (!clientIp) {
-    return next();
-  }
-
-  const banned = db.prepare('SELECT id FROM banned_ips WHERE ip = ?').get(clientIp);
-  if (banned) {
-    return res.status(403).json({ error: 'Seu IP foi bloqueado por um administrador.' });
-  }
-
-  return next();
 }
 
 function parseCategoriesString(value) {
@@ -339,15 +390,6 @@ function normalizeStatusLabel(value) {
 }
 
 function normalizeMangaTitleKey(value) {
-  return String(value || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-}
-
-function normalizeGenreToken(value) {
   return String(value || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -387,32 +429,6 @@ function areEquivalentByGenreAndDescription(mangaA, mangaB) {
   return hasTitleInDescription(mangaA, mangaB);
 }
 
-function dedupeMangaItems(list) {
-  const output = [];
-  const seenTitles = new Set();
-
-  for (const item of Array.isArray(list) ? list : []) {
-    const titleKey = normalizeMangaTitleKey(item?.title);
-    if (titleKey && seenTitles.has(titleKey)) {
-      // Já temos o mesmo título, elimina repetição.
-      // eslint-disable-next-line no-continue
-      continue;
-    }
-
-    const repeatedByContent = output.some((existing) => areEquivalentByGenreAndDescription(existing, item));
-    if (repeatedByContent) {
-      // Mesmo mangá com título alternativo, evita duplicata na lista.
-      // eslint-disable-next-line no-continue
-      continue;
-    }
-
-    if (titleKey) seenTitles.add(titleKey);
-    output.push(item);
-  }
-
-  return output;
-}
-
 function mapProfileLanguageToTesteLanguage(language, fallback = 'pt') {
   const normalized = normalizeProfileLanguage(language, 'pt-br');
   if (normalized === 'es') return 'es';
@@ -423,6 +439,11 @@ function mapProfileLanguageToTesteLanguage(language, fallback = 'pt') {
 
 function normalizeTesteSourceLanguage(value) {
   const raw = String(value || '').trim().toLowerCase();
+  if (raw === 'portuguese' || raw === 'portugues' || raw === 'pt-br' || raw === 'pt') return 'pt-br';
+  if (raw === 'english' || raw === 'ingles' || raw === 'en' || raw === 'en-us' || raw === 'en-gb') return 'en';
+  if (raw === 'spanish' || raw === 'espanol' || raw === 'es' || raw === 'es-la' || raw === 'es-419' || raw === 'es-es') return 'es';
+  if (raw === 'japanese' || raw === 'japones' || raw === 'ja' || raw === 'jp') return 'ja';
+  
   const normalized = normalizeLanguageCode(raw, raw);
   if (normalized === 'pt' || normalized === 'pt-br') return 'pt-br';
   if (normalized === 'es' || normalized === 'es-la' || normalized === 'es-419') return 'es';
@@ -442,21 +463,6 @@ function buildSuwayomiUrl(pathName, query = null) {
   return url.toString();
 }
 
-async function fetchSuwayomiJson(pathName, query = null, options = {}) {
-  const url = buildSuwayomiUrl(pathName, query);
-  const cacheTtl = Math.max(1000, Number(options.ttlMs) || 90_000);
-  const skipCache = options.skipCache === true;
-  const cacheKey = skipCache ? '' : `suwayomi:${url}`;
-
-  return fetchJson(url, {
-    cacheKey,
-    ttlMs: cacheTtl,
-    timeoutMs: Math.max(2000, Number(options.timeoutMs) || 20_000),
-    headers: {
-      Accept: 'application/json'
-    }
-  });
-}
 
 function shouldIncludeSuwayomiSourceByLanguage(sourceLang, requestedLanguage) {
   const normalizedRequested = String(requestedLanguage || 'pt').trim().toLowerCase();
@@ -479,32 +485,8 @@ function normalizeSuwayomiSource(rawSource) {
     name: String(rawSource?.name || `Fonte ${sourceId || 'Suwayomi'}`).trim(),
     lang: sourceLang,
     icon: iconPath ? `${SUWAYOMI_BASE}${iconPath}` : '',
-    supportsLatest: parseBooleanLike(rawSource?.supportsLatest, false)
-  };
-}
-
-async function fetchSuwayomiSources(language = 'all') {
-  const normalizedLanguage = String(language || 'all').trim().toLowerCase() || 'all';
-  const allSources = await suwayomiSourcesCache.wrap(
-    'all',
-    async () => {
-      const payload = await fetchSuwayomiJson('/source/list', null, {
-        ttlMs: 5 * 60 * 1000,
-        timeoutMs: 8000
-      });
-      return Array.isArray(payload) ? payload : [];
-    },
-    5 * 60 * 1000
-  );
-
-  const mapped = allSources
-    .map(normalizeSuwayomiSource)
-    .filter((item) => item.id);
-  const filtered = mapped.filter((item) => shouldIncludeSuwayomiSourceByLanguage(item.lang, normalizedLanguage));
-
-  return {
-    total: filtered.length,
-    sources: filtered
+    supportsLatest: parseBooleanLike(rawSource?.supportsLatest, false),
+    isNsfw: parseBooleanLike(rawSource?.isNsfw, false)
   };
 }
 
@@ -544,7 +526,7 @@ function buildDiscoverCatalogWhereParts(alias = 'm') {
   const safeAlias = normalizeSqlAlias(alias);
   return [
     `${safeAlias}.cover_url IS NOT NULL AND TRIM(${safeAlias}.cover_url) <> ''`,
-    `EXISTS (SELECT 1 FROM manga_categories mg2 WHERE mg2.manga_id = ${safeAlias}.id)`,
+    `(EXISTS (SELECT 1 FROM manga_categories mg2 WHERE mg2.manga_id = ${safeAlias}.id) OR EXISTS (SELECT 1 FROM manga_origins mo2 WHERE mo2.manga_id = ${safeAlias}.id AND mo2.source_url = 'suwayomi://source/1639829368022947378'))`,
     buildChapterReadySourceExistsClause(safeAlias)
   ];
 }
@@ -587,20 +569,77 @@ function buildExcludedBannedMangasClause(alias = 'm') {
 
 function buildChapterReadySourceExistsClause(alias = 'm') {
   const safeAlias = normalizeSqlAlias(alias);
-  
-  // Verifica se existe no cache de fontes OU se existe uma origem salva (manga_origins)
-  // Se o mangá for novo (sem cache nem origem), deixamos ele aparecer se tiver cover_url (Discovery)
+
+  // Só recomenda mangás que tenham capítulos disponíveis (total_chapters > 0) e cache local pronto OU fonte habilitada ativa
   return `(
-    EXISTS (
-      SELECT 1 FROM manga_source_cache sc
-      WHERE sc.manga_id = ${safeAlias}.id AND sc.chapter_count > 0
+    COALESCE(${safeAlias}.total_chapters, 0) > 0
+    AND (
+      EXISTS (
+        SELECT 1 FROM downloaded_mangas dm
+        WHERE dm.manga_id = ${safeAlias}.id AND dm.status = 'ready' AND dm.chapters_count > 0
+      )
+      OR EXISTS (
+        SELECT 1 FROM manga_source_cache sc
+        JOIN enabled_sources es ON es.source_id = sc.source_id AND es.is_active = 1
+        LEFT JOIN source_health sh ON sh.source_url = sc.source_url
+        WHERE sc.manga_id = ${safeAlias}.id
+          AND sc.chapter_count > 0
+          AND COALESCE(sh.status, 'unknown') <> 'down'
+      )
+      OR EXISTS (
+        SELECT 1 FROM manga_origins mo
+        JOIN enabled_sources es
+          ON es.source_id = REPLACE(mo.source_url, 'suwayomi://source/', '')
+         AND es.is_active = 1
+        LEFT JOIN source_health sh ON sh.source_url = mo.source_url
+        WHERE mo.manga_id = ${safeAlias}.id
+          AND mo.source_url LIKE 'suwayomi://source/%'
+          AND COALESCE(sh.status, 'unknown') <> 'down'
+      )
     )
-    OR EXISTS (
-      SELECT 1 FROM manga_origins mo
-      WHERE mo.manga_id = ${safeAlias}.id
-    )
-    OR (${safeAlias}.cover_url IS NOT NULL AND TRIM(${safeAlias}.cover_url) <> '')
   )`;
+}
+
+function notifyAdminsSourceDown(sourceUrl, sourceName, errorMessage = '') {
+  try {
+    const sourceId = extractSuwayomiSourceIdFromUrl(sourceUrl);
+    if (!sourceId) return;
+
+    const enabledSource = db.prepare(`
+      SELECT source_id, source_name, is_active
+      FROM enabled_sources
+      WHERE source_id = ? AND is_active = 1
+    `).get(sourceId);
+    if (!enabledSource) return;
+
+    const displayName = String(sourceName || enabledSource.source_name || `Fonte ${sourceId}`).trim();
+    const admins = db.prepare('SELECT id FROM users WHERE is_admin = 1 OR is_owner = 1').all();
+    if (admins.length === 0) return;
+
+    const title = `Fonte caída: ${displayName}`;
+    const safeError = String(errorMessage || 'Fonte indisponível ou removida do Suwayomi.').trim().slice(0, 220);
+    const body = `A fonte "${displayName}" (ID ${sourceId}) está fora do ar (${safeError}). Acesse Admin → Fontes para verificar ou remover.`;
+    const now = new Date().toISOString();
+
+    const checkExistingStmt = db.prepare(`
+      SELECT id FROM user_notifications
+      WHERE user_id = ? AND type = 'source_down' AND title = ? AND read_at IS NULL
+      LIMIT 1
+    `);
+    const insertStmt = db.prepare(`
+      INSERT INTO user_notifications (user_id, manga_id, type, title, body, chapter_count, created_at)
+      VALUES (?, NULL, 'source_down', ?, ?, 0, ?)
+    `);
+
+    for (const admin of admins) {
+      const existing = checkExistingStmt.get(admin.id, title);
+      if (!existing) {
+        insertStmt.run(admin.id, title, body, now);
+      }
+    }
+  } catch (err) {
+    console.warn('[source-health] Falha ao notificar admins sobre fonte caída:', err.message);
+  }
 }
 
 function upsertSourceHealthStatus(sourceUrl, status, sourceName = '', errorMessage = '') {
@@ -611,6 +650,8 @@ function upsertSourceHealthStatus(sourceUrl, status, sourceName = '', errorMessa
   const safeName = String(sourceName || '').replace(/\s+/g, ' ').trim().slice(0, 220);
   const safeError = String(errorMessage || '').replace(/\s+/g, ' ').trim().slice(0, 500);
   const initialFailureCount = normalizedStatus === 'down' ? 1 : 0;
+
+  const previous = db.prepare('SELECT status, failure_count, source_name FROM source_health WHERE source_url = ?').get(normalizedUrl);
 
   db.prepare(`
     INSERT INTO source_health (
@@ -646,6 +687,15 @@ function upsertSourceHealthStatus(sourceUrl, status, sourceName = '', errorMessa
     initialFailureCount,
     normalizedStatus === 'down' ? safeError : ''
   );
+
+  // Notifica admins quando uma fonte ativa cai (na transição para down ou se já está caída sem alerta não lido)
+  if (normalizedStatus === 'down') {
+    const wasAlreadyDown = previous?.status === 'down';
+    const nextFailureCount = wasAlreadyDown ? (Number(previous?.failure_count) || 0) + 1 : 1;
+    if (!wasAlreadyDown || nextFailureCount === 3 || nextFailureCount % 20 === 0) {
+      notifyAdminsSourceDown(normalizedUrl, safeName || previous?.source_name || '', safeError);
+    }
+  }
 }
 
 function markSourceAsUp(sourceUrl, sourceName = '') {
@@ -653,7 +703,7 @@ function markSourceAsUp(sourceUrl, sourceName = '') {
 }
 
 function markSourceAsDown(sourceUrl, sourceName = '', errorMessage = '') {
-  upsertSourceHealthStatus(sourceUrl, 'down', sourceName, errorMessage || 'Fonte indisponível.');
+  upsertSourceHealthStatus(sourceUrl, 'down', sourceName, errorMessage || 'Source unavailable.');
 }
 
 function getBlockedSourceUrlSet(maxAgeHours = SOURCE_DOWN_BLOCK_HOURS) {
@@ -752,24 +802,7 @@ async function refreshSuwayomiSourceHealthSnapshot(options = {}) {
     if (sourceInfo) {
       markSourceAsUp(sourceUrl, sourceInfo.name || fallbackName);
     } else {
-      markSourceAsDown(sourceUrl, fallbackName, 'Fonte não encontrada no Suwayomi.');
-    }
-  });
-
-  const knownHttpSources = db.prepare(`
-    SELECT
-      source_url,
-      MAX(CASE WHEN TRIM(source_name) <> '' THEN source_name ELSE '' END) AS source_name
-    FROM manga_origins
-    WHERE source_url LIKE 'http://%' OR source_url LIKE 'https://%'
-    GROUP BY source_url
-  `).all();
-
-  knownHttpSources.forEach((row) => {
-    const sourceUrl = normalizeSourceUrl(row?.source_url);
-    if (!sourceUrl) return;
-    if (sourceUrl.includes('mangadex.org')) {
-      markSourceAsUp(sourceUrl, row?.source_name || 'MangaDex');
+      markSourceAsDown(sourceUrl, fallbackName, 'Source not found in Suwayomi.');
     }
   });
 
@@ -812,8 +845,7 @@ function normalizeSuwayomiGenres(rawValue) {
 function formatSuwayomiManga(rawManga, sourceMeta = null) {
   const sourceId = String(rawManga?.sourceId || rawManga?.source_id || sourceMeta?.id || '').trim();
   const genres = normalizeSuwayomiGenres(rawManga?.genre);
-  const nsfwGenres = ['hentai', 'ecchi', 'doujin', 'adult', '18+', '+18', 'uncensored', 'loli', 'shota', 'sexual violence', 'incest', 'rape', 'netorare', 'ntr', 'yaoi', 'yuri', 'smut'];
-  const isNsfw = genres.some(g => nsfwGenres.includes(g.toLowerCase()));
+  const isNsfw = genres.some((genre) => isNsfwCategoryName(genre));
   return {
     id: String(rawManga?.id || '').trim(),
     title: String(rawManga?.title || '').trim(),
@@ -890,348 +922,6 @@ function readCachedSuwayomiChapterRef(mangaExternalId, chapterRef) {
   `).get(mangaId, ref);
 }
 
-async function searchSuwayomiCatalog(query, options = {}) {
-  const searchTerm = String(query || '').trim();
-  if (!searchTerm) {
-    return {
-      query: '',
-      page: 1,
-      total: 0,
-      results: [],
-      errors: []
-    };
-  }
-
-  const page = Math.max(1, Number(options.page) || 1);
-  const requestedSourceId = String(options.sourceId || '').trim();
-  const requestedLanguage = String(options.lang || 'pt').trim().toLowerCase() || 'pt';
-  const sourcePayload = await fetchSuwayomiSources('all');
-  const sourceMap = new Map(sourcePayload.sources.map((source) => [source.id, source]));
-
-  let selectedSources;
-  if (requestedSourceId) {
-    const source = sourceMap.get(requestedSourceId) || {
-      id: requestedSourceId,
-      name: `Fonte ${requestedSourceId}`,
-      lang: '',
-      supportsLatest: false
-    };
-    selectedSources = [source];
-  } else {
-    selectedSources = sourcePayload.sources
-      .filter((source) => shouldIncludeSuwayomiSourceByLanguage(source.lang, requestedLanguage))
-      .sort((a, b) => {
-        const latestDiff = Number(b.supportsLatest) - Number(a.supportsLatest);
-        if (latestDiff !== 0) return latestDiff;
-        return String(a.name).localeCompare(String(b.name), 'pt-BR');
-      })
-      .slice(0, SUWAYOMI_SEARCH_MAX_SOURCES);
-  }
-
-  const results = [];
-  const errors = [];
-
-  await runTasksWithConcurrency(selectedSources, SUWAYOMI_SEARCH_CONCURRENCY, async (source) => {
-    try {
-      const payload = await fetchSuwayomiJson(`/source/${encodeURIComponent(source.id)}/search`, {
-        searchTerm,
-        page
-      }, {
-        ttlMs: 60_000,
-        timeoutMs: 12_000
-      });
-
-      const mangas = Array.isArray(payload?.mangaList) ? payload.mangaList : [];
-      mangas.forEach((rawManga) => {
-        const formatted = formatSuwayomiManga(rawManga, source);
-        if (!formatted.id || !formatted.source_id) return;
-        results.push(formatted);
-      });
-    } catch (error) {
-      errors.push({
-        source_id: source.id,
-        error: String(error?.message || error)
-      });
-    }
-    return null;
-  });
-
-  return {
-    query: searchTerm,
-    page,
-    total: results.length,
-    results,
-    errors
-  };
-}
-
-async function fetchSuwayomiPopularBySource(sourceId, page = 1) {
-  const normalizedSourceId = String(sourceId || '').trim();
-  if (!normalizedSourceId) {
-    return {
-      source_id: '',
-      page: 1,
-      has_next: false,
-      total: 0,
-      results: []
-    };
-  }
-
-  const sourcePayload = await fetchSuwayomiSources('all');
-  const source = sourcePayload.sources.find((item) => item.id === normalizedSourceId) || {
-    id: normalizedSourceId,
-    name: `Fonte ${normalizedSourceId}`,
-    lang: '',
-    supportsLatest: false
-  };
-
-  const safePage = Math.max(1, Number(page) || 1);
-  const payload = await fetchSuwayomiJson(`/source/${encodeURIComponent(normalizedSourceId)}/popular/${safePage}`, null, {
-    ttlMs: 90_000,
-    timeoutMs: 12_000
-  });
-  const mangaList = Array.isArray(payload?.mangaList) ? payload.mangaList : [];
-  const results = mangaList
-    .map((rawManga) => formatSuwayomiManga(rawManga, source))
-    .filter((item) => item.id && item.source_id);
-
-  return {
-    source_id: normalizedSourceId,
-    page: safePage,
-    has_next: Boolean(payload?.hasNextPage),
-    total: results.length,
-    results
-  };
-}
-
-async function fetchSuwayomiLatestBySource(sourceId, page = 1) {
-  const normalizedSourceId = String(sourceId || '').trim();
-  if (!normalizedSourceId) {
-    return {
-      source_id: '',
-      page: 1,
-      has_next: false,
-      total: 0,
-      results: []
-    };
-  }
-
-  const sourcePayload = await fetchSuwayomiSources('all');
-  const source = sourcePayload.sources.find((item) => item.id === normalizedSourceId) || {
-    id: normalizedSourceId,
-    name: `Fonte ${normalizedSourceId}`,
-    lang: '',
-    supportsLatest: false
-  };
-
-  const safePage = Math.max(1, Number(page) || 1);
-  const payload = await fetchSuwayomiJson(`/source/${encodeURIComponent(normalizedSourceId)}/latest/${safePage}`, null, {
-    ttlMs: 90_000,
-    timeoutMs: 12_000
-  });
-  const mangaList = Array.isArray(payload?.mangaList) ? payload.mangaList : [];
-  const results = mangaList
-    .map((rawManga) => formatSuwayomiManga(rawManga, source))
-    .filter((item) => item.id && item.source_id);
-
-  return {
-    source_id: normalizedSourceId,
-    page: safePage,
-    has_next: Boolean(payload?.hasNextPage),
-    total: results.length,
-    results
-  };
-}
-
-async function fetchSuwayomiMangaChapters(mangaExternalId, order = 'desc', options = {}) {
-  const mangaId = String(mangaExternalId || '').trim();
-  const normalizedOrder = String(order || 'desc').trim().toLowerCase();
-  if (!mangaId) {
-    return {
-      manga_id: '',
-      total: 0,
-      chapters: []
-    };
-  }
-
-  const payload = await fetchSuwayomiJson(`/manga/${encodeURIComponent(mangaId)}/chapters`, null, {
-    ttlMs: 5 * 60 * 1000,
-    skipCache: options.skipCache
-  });
-  const chapters = (Array.isArray(payload) ? payload : [])
-    .map(formatSuwayomiChapter)
-    .filter((chapter) => chapter.chapter_id);
-
-  const tx = db.transaction(() => {
-    chapters.forEach((chapter) => {
-      if (!Number.isInteger(chapter.chapter_index)) return;
-      cacheSuwayomiChapterRef(mangaId, chapter.chapter_id, chapter.chapter_index, chapter.pages);
-    });
-  });
-  tx();
-
-  chapters.sort((a, b) => {
-    const aNumber = Number(a.index);
-    const bNumber = Number(b.index);
-    const aSortable = Number.isFinite(aNumber) ? aNumber : 0;
-    const bSortable = Number.isFinite(bNumber) ? bNumber : 0;
-    return normalizedOrder === 'asc' ? aSortable - bSortable : bSortable - aSortable;
-  });
-
-  return {
-    manga_id: mangaId,
-    total: chapters.length,
-    chapters
-  };
-}
-
-async function resolveSuwayomiChapterRouteIndex(mangaExternalId, chapterRef, explicitRouteIndex = null, skipCache = false) {
-  const mangaId = String(mangaExternalId || '').trim();
-  const ref = String(chapterRef || '').trim();
-  
-  if (explicitRouteIndex !== null && explicitRouteIndex !== undefined && explicitRouteIndex !== '') {
-    const routeIndexCandidate = Number(explicitRouteIndex);
-    if (Number.isInteger(routeIndexCandidate) && routeIndexCandidate >= 0) {
-      return routeIndexCandidate;
-    }
-  }
-
-  if (!skipCache) {
-    const cached = readCachedSuwayomiChapterRef(mangaId, ref);
-    if (Number.isInteger(Number(cached?.chapter_route_index)) && Number(cached.chapter_route_index) >= 0) {
-      return Number(cached.chapter_route_index);
-    }
-  }
-
-  const chapterPayload = await fetchSuwayomiMangaChapters(mangaId, 'desc', { skipCache });
-  const chapters = Array.isArray(chapterPayload?.chapters) ? chapterPayload.chapters : [];
-  
-  let chapter = chapters.find((item) => String(item.chapter_id || '').trim() === ref);
-
-  if (!chapter) {
-    const refNumeric = Number(ref);
-    if (Number.isFinite(refNumeric)) {
-      chapter = chapters.find((item) => Number(item.index) === refNumeric) || null;
-    }
-  }
-
-  if (!chapter || !Number.isInteger(chapter.chapter_index) || chapter.chapter_index < 0) {
-    throw new Error('Capítulo não encontrado');
-  }
-
-  cacheSuwayomiChapterRef(mangaId, ref, chapter.chapter_index, chapter.pages);
-  return chapter.chapter_index;
-}
-
-async function fetchSuwayomiChapterPages(mangaExternalId, chapterRef, options = {}) {
-  const mangaId = String(mangaExternalId || '').trim();
-  const ref = String(chapterRef || '').trim();
-  if (!mangaId || !ref) {
-    throw new Error('Parâmetros de capítulo inválidos.');
-  }
-
-  let routeIndex = await resolveSuwayomiChapterRouteIndex(mangaId, ref, options.routeIndex);
-  let chapterDetails;
-  let lastError;
-  
-  const tryFetch = async (idx) => {
-    return fetchSuwayomiJson(`/manga/${encodeURIComponent(mangaId)}/chapter/${idx}`, null, {
-      ttlMs: 0,
-      skipCache: true,
-      timeoutMs: 15_000
-    });
-  };
-
-  try {
-    chapterDetails = await tryFetch(routeIndex);
-  } catch (err) {
-    lastError = err;
-    // Se falhar (404 ou 500), tentamos re-sincronizar os capítulos e buscar pelo ref ou número
-    try {
-      console.log(`[fetchPages] Falha no índice ${routeIndex} (${err.message}). Tentando re-resolver...`);
-      routeIndex = await resolveSuwayomiChapterRouteIndex(mangaId, ref, null, true);
-      chapterDetails = await tryFetch(routeIndex);
-    } catch (err2) {
-      // Se ainda falhar, tentamos uma última vez buscando o capítulo pelo número (caso o ID tenha mudado)
-      try {
-        const list = await fetchSuwayomiMangaChapters(mangaId, 'desc', { skipCache: true });
-        const found = list.chapters.find(c => String(c.chapter_id) === ref || String(c.id) === ref);
-        if (found && Number.isInteger(found.chapter_index) && found.chapter_index !== routeIndex) {
-          routeIndex = found.chapter_index;
-          chapterDetails = await tryFetch(routeIndex);
-        } else {
-          throw err2;
-        }
-      } catch (err3) {
-        throw new Error(`O Suwayomi retornou um erro ao carregar este capítulo (Fonte: ${mangaId}, Cap: ${ref}). Detalhes: ${err.message}`);
-      }
-    }
-  }
-
-  if (!chapterDetails) {
-    throw new Error(`O Suwayomi retornou um erro ao carregar este capítulo (Fonte: ${mangaId}, Cap: ${ref}). Detalhes: ${lastError?.message || 'Erro desconhecido'}`);
-  }
-
-  let pageCount = Number(chapterDetails?.pageCount);
-  if (!Number.isFinite(pageCount) || pageCount <= 0) {
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000);
-      try {
-        const probe = await fetch(`${SUWAYOMI_API_BASE}/manga/${encodeURIComponent(mangaId)}/chapter/${routeIndex}/page/0`, {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'Quadroz/1.0',
-            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
-          }
-        });
-        if (probe.ok) {
-          const updatedDetails = await fetchSuwayomiJson(`/manga/${encodeURIComponent(mangaId)}/chapter/${routeIndex}`, null, {
-            ttlMs: 60_000,
-            timeoutMs: 12_000,
-            skipCache: true
-          });
-          if (updatedDetails) {
-            chapterDetails = updatedDetails;
-            pageCount = Number(chapterDetails?.pageCount);
-          }
-        }
-      } finally {
-        clearTimeout(timeout);
-      }
-    } catch {
-      // Ignorar erro do probe
-    }
-  }
-
-  if (!Number.isFinite(pageCount) || pageCount <= 0) {
-    throw new Error('Páginas não disponíveis para este capítulo');
-  }
-
-  const safePageCount = Math.max(1, Math.round(pageCount));
-  const pages = Array.from({ length: safePageCount }, (_item, index) => ({
-    index: index + 1,
-    url: `${SUWAYOMI_API_BASE}/manga/${encodeURIComponent(mangaId)}/chapter/${routeIndex}/page/${index}`
-  }));
-
-  cacheSuwayomiChapterRef(mangaId, ref, routeIndex, safePageCount);
-  const chapterDetailsId = String(chapterDetails?.id || '').trim();
-  if (chapterDetailsId && chapterDetailsId !== ref) {
-    cacheSuwayomiChapterRef(mangaId, chapterDetailsId, routeIndex, safePageCount);
-  }
-
-  return {
-    manga_id: mangaId,
-    chapter_ref: ref,
-    chapter_index: chapterDetails?.chapterNumber ?? null,
-    chapter_id: chapterDetailsId || ref,
-    chapter_route_index: routeIndex,
-    chapter_name: String(chapterDetails?.name || '').trim(),
-    total_pages: pages.length,
-    pages
-  };
-}
-
 async function fetchTesteJson(pathName, query = null, options = {}) {
   const safePath = String(pathName || '').startsWith('/') ? String(pathName || '') : `/${String(pathName || '')}`;
 
@@ -1274,29 +964,6 @@ async function fetchTesteJson(pathName, query = null, options = {}) {
   throw new Error(`Endpoint Suwayomi não suportado: ${safePath}`);
 }
 
-function serializeMangaRow(row) {
-  const genres = parseCategoriesString(row.genres ?? row.categories);
-  const categories = parseCategoriesString(row.user_categories);
-
-  return {
-    id: row.id,
-    title: row.title,
-    description: row.description,
-    author: row.author,
-    coverUrl: buildImageProxyUrl(row.cover_url) || row.cover_url,
-    totalChapters: row.total_chapters,
-    favoriteCount: row.favorite_count || 0,
-    isFavorited: Boolean(row.is_favorited),
-    inLibrary: Boolean(row.in_library),
-    publicationStatus: row.publication_status || 'unknown',
-    sourceLang: row.source_lang || '',
-    chaptersConsistent: row.chapters_consistent === 1,
-    genres,
-    categories,
-    isNsfw: row.is_nsfw === 1
-  };
-}
-
 function getMangaOrigins(mangaId) {
   return db
     .prepare(`
@@ -1309,126 +976,7 @@ function getMangaOrigins(mangaId) {
 }
 
 function findMangaByNormalizedTitle(normalizedTitle) {
-  if (!normalizedTitle) return null;
-  return db
-    .prepare('SELECT id FROM mangas WHERE normalized_title = ? ORDER BY id ASC LIMIT 1')
-    .get(normalizedTitle);
-}
-
-function buildUniqueMangaTitle(baseTitle, externalId) {
-  const fallback = `Mangá ${externalId || Date.now()}`;
-  const normalized = String(baseTitle || '').trim();
-  const safeBase = normalized || fallback;
-  let candidate = safeBase.slice(0, 200);
-  let suffix = 2;
-
-  while (db.prepare('SELECT id FROM mangas WHERE title = ?').get(candidate)) {
-    const nextSuffix = ` (${suffix})`;
-    const maxBaseLength = Math.max(1, 200 - nextSuffix.length);
-    candidate = `${safeBase.slice(0, maxBaseLength)}${nextSuffix}`;
-    suffix += 1;
-  }
-
-  return candidate;
-}
-
-function upsertSuwayomiManga(rawManga, sourceLang = '') {
-  const externalId = String(rawManga?.id || '').trim();
-  const sourceId = String(rawManga?.source_id || '').trim();
-  if (!externalId || !sourceId) return null;
-
-  const sourceUrl = `suwayomi://source/${sourceId}`;
-  const sourceName = String(rawManga?.source_name || `Suwayomi ${sourceId}`).trim();
-  const normalizedTitle = normalizeMangaTitleKey(rawManga?.title);
-  const title = String(rawManga?.title || '').trim();
-  const description = String(rawManga?.description || '').trim() || 'Sem descrição disponível.';
-  const author = String(rawManga?.author || '').trim() || 'Autor desconhecido';
-  const coverUrl = normalizeExternalImageUrl(rawManga?.cover || '');
-  const publicationStatus = normalizeStatusLabel(rawManga?.status);
-  const normalizedSourceLang = normalizeTesteSourceLanguage(sourceLang || rawManga?.lang || '');
-
-  const existingOrigin = db
-    .prepare('SELECT manga_id FROM manga_origins WHERE source_url = ? AND external_id = ?')
-    .get(sourceUrl, externalId);
-
-  let mangaId = Number(existingOrigin?.manga_id || 0);
-  if (!Number.isInteger(mangaId) || mangaId < 1) {
-    const byNormalizedTitle = findMangaByNormalizedTitle(normalizedTitle);
-    mangaId = Number(byNormalizedTitle?.id || 0);
-  }
-
-  if (!Number.isInteger(mangaId) || mangaId < 1) {
-    const uniqueTitle = buildUniqueMangaTitle(title, externalId);
-    const insert = db.prepare(`
-      INSERT INTO mangas (
-        title,
-        normalized_title,
-        description,
-        author,
-        cover_url,
-        publication_status,
-        source_lang,
-        total_chapters,
-        chapters_consistent,
-        last_synced_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, datetime('now'))
-    `).run(
-      uniqueTitle,
-      normalizedTitle || normalizeMangaTitleKey(uniqueTitle),
-      description,
-      author,
-      coverUrl || null,
-      publicationStatus,
-      normalizedSourceLang || null
-    );
-    mangaId = Number(insert.lastInsertRowid);
-  }
-
-  if (!Number.isInteger(mangaId) || mangaId < 1) return null;
-
-  const allGenres = [
-    ...(rawManga?.genre || rawManga?.genres || []),
-    ...(rawManga?.tags || [])
-  ];
-  const genreHasNsfw = Array.isArray(allGenres) && allGenres.some(g => isNsfwCategoryName(g));
-
-  db.prepare(`
-    UPDATE mangas
-    SET
-      title = COALESCE(NULLIF(?, ''), title),
-      normalized_title = COALESCE(NULLIF(?, ''), normalized_title),
-      description = COALESCE(NULLIF(?, ''), description),
-      author = COALESCE(NULLIF(?, ''), author),
-      cover_url = COALESCE(NULLIF(?, ''), cover_url),
-      publication_status = COALESCE(NULLIF(?, ''), publication_status),
-      source_lang = COALESCE(NULLIF(?, ''), source_lang),
-      is_nsfw = CASE WHEN ? = 1 OR is_nsfw = 1 THEN 1 ELSE 0 END,
-      last_synced_at = datetime('now')
-    WHERE id = ?
-  `).run(
-    title,
-    normalizedTitle,
-    description,
-    author,
-    coverUrl,
-    publicationStatus,
-    normalizedSourceLang,
-    genreHasNsfw ? 1 : 0,
-    mangaId
-  );
-
-  if (normalizedSourceLang) {
-    db.prepare('INSERT OR IGNORE INTO manga_languages (manga_id, language) VALUES (?, ?)')
-      .run(mangaId, normalizedSourceLang);
-  }
-
-  upsertMangaOrigin(mangaId, sourceName, sourceUrl, externalId);
-  const runtimeAliases = extractAlternativeTitlesFromRawPayload(rawManga, 24);
-  if (runtimeAliases.length > 0) {
-    saveMangaAliases(mangaId, runtimeAliases, 'suwayomi-runtime');
-  }
-  return mangaId;
+  return mangaRepository.findMangaByNormalizedTitle(normalizedTitle);
 }
 
 function fetchSerializedMangasByIds(mangaIds, userId) {
@@ -1542,53 +1090,6 @@ function weightedRandomPick(items, limit) {
   return picked;
 }
 
-function buildRecommendedMangas(userId, limit = 16, random = false) {
-  const targetLimit = Math.max(1, Math.min(40, Number(limit) || 16));
-  const targetUserId = Number(userId);
-  const isLoggedIn = targetUserId > 0;
-  
-  const baseWhereParts = buildSavedCatalogWhereParts('m').concat([
-    buildChapterReadySourceExistsClause('m'),
-    buildExcludedBannedMangasClause('m')
-  ]);
-  const baseWhereParams = [];
-
-  const rows = db.prepare(`
-    SELECT
-      m.id,
-      m.title,
-      m.description,
-      m.author,
-      m.cover_url,
-      m.total_chapters,
-      m.publication_status,
-      m.source_lang,
-      m.chapters_consistent,
-      COALESCE(fc.favorite_count, 0) AS favorite_count,
-      EXISTS(SELECT 1 FROM favorites f WHERE f.user_id = ? AND f.manga_id = m.id) AS is_favorited,
-      EXISTS(SELECT 1 FROM library_entries le WHERE le.user_id = ? AND le.manga_id = m.id) AS in_library,
-      GROUP_CONCAT(DISTINCT g.name) AS genres,
-      COALESCE(m.last_synced_at, m.created_at) AS synced_at
-    FROM mangas m
-    LEFT JOIN (
-      SELECT manga_id, COUNT(*) AS favorite_count
-      FROM favorites
-      GROUP BY manga_id
-    ) fc ON fc.manga_id = m.id
-    LEFT JOIN manga_categories mg ON mg.manga_id = m.id
-    LEFT JOIN categories g ON g.id = mg.category_id
-    WHERE ${baseWhereParts.join(' AND ')}
-    GROUP BY m.id
-    ORDER BY ${random ? 'random()' : 'm.id DESC'}
-    LIMIT ${random ? targetLimit : 100}
-  `).all(targetUserId || -1, targetUserId || -1, ...baseWhereParams);
-
-  const serialized = rows.map((row) => serializeMangaRow(row));
-  const deduped = dedupeMangaItems(serialized);
-
-  return deduped.slice(0, targetLimit);
-}
-
 function normalizeChapterNumber(value, fallback) {
   const parsed = Number(value);
   if (Number.isFinite(parsed) && parsed > 0) {
@@ -1597,69 +1098,191 @@ function normalizeChapterNumber(value, fallback) {
   return fallback;
 }
 
+function resolveExistingUserId(userId) {
+  const targetUserId = Number(userId);
+  if (!Number.isInteger(targetUserId) || targetUserId < 1) return null;
+  const exists = db.prepare('SELECT 1 FROM users WHERE id = ? LIMIT 1').get(targetUserId);
+  return exists ? targetUserId : null;
+}
+
 function ensureUserPreference(userId) {
+  const targetUserId = resolveExistingUserId(userId);
+  if (!targetUserId) return false;
   db.prepare(`
     INSERT INTO user_preferences (user_id, preferred_language, nsfw_protection, updated_at)
     VALUES (?, 'pt-br', 1, datetime('now'))
     ON CONFLICT(user_id) DO NOTHING
-  `).run(userId);
+  `).run(targetUserId);
+  return true;
 }
 
 function getUserPreferredLanguage(userId) {
-  if (!userId) return 'pt-br';
-  ensureUserPreference(userId);
-  const row = db.prepare('SELECT preferred_language FROM user_preferences WHERE user_id = ?').get(userId);
+  const targetUserId = resolveExistingUserId(userId);
+  if (!targetUserId) return 'pt-br';
+  ensureUserPreference(targetUserId);
+  const row = db.prepare('SELECT preferred_language FROM user_preferences WHERE user_id = ?').get(targetUserId);
   return normalizeProfileLanguage(row?.preferred_language, 'pt-br');
 }
 
-const NSFW_CATEGORIES = [
-  // Gêneros H/NSFW principais
-  'Hentai', 'Ecchi', 'Doujin', 'Adult', '18+', '+18', 'Uncensored', 'Mature',
-  'Smut', 'Erotic', 'Lewd', 'Porn', 'Pornographic', 'Sex', 'Sexual', 'Sexo Explicito',
-  // Conteúdo explícito
-  'Anal', 'Anal Sex', 'Analingus', 'Blowjob', 'Blowjobs', 'Cum', 'Cumshot', 'Cumshots',
-  'Creampie', 'Deepthroat', 'Double Penetration', 'Fisting', 'Gangbang', 'Group Sex',
-  'Masturbation', 'Oral Sex', 'Vaginal', 'Penis', 'Pussy', 'Cock', 'Bukkake',
-  'Footjob', 'Paizuri', 'Tentacles', 'Lactation',
-  // Conteúdo adulto/tema
-  'Bdsm', 'Bondage', 'Domination', 'Submission', 'Futanari', 'Futa',
-  'Milf', 'Gyaru', 'Monster Girl', 'Monster Girls',
-  'Transformation', 'Hypnosis', 'Mind Control', 'Hypno',
-  'Pregnant', 'Pregnancy', 'Exhibitionism', 'Voyeurism',
-  'Slut', 'Whore', 'Netorare', 'NTR', 'Cuckold',
-  'Ugly Bastard', 'Adults Only', 'Suggestive',
-  // Conteúdo extremo/proibido
-  'Incest', 'Rape', 'Sexual Violence', 'Bestiality', 'Necrophilia',
-  'Loli', 'Lolicon', 'Shota', 'Shotacon', 'Toddler', 'Preteen', 'Preteen Girls',
-  'Grooming',
-  // Boys Love / Girls Love
-  'Yaoi', 'Yuri', 'BL', 'GL', 'Girls Love', 'Boys Love',
-  // Outros
-  'Trap', 'Femboy', 'Crossdressing',
-  // Novos termos detectados
-  'Small Tits', 'Big Tits', 'Boobs', 'Tits', 'Amateur', 'Straight Sex', 'Hot'
-];
+// Niveis de protecao NSFW: 1=Seguro, 2=Moderado, 3=Livre
+const NSFW_LEVEL_NAMES = { 1: 'Seguro', 2: 'Moderado', 3: 'Livre' };
 
-function isNsfwCategoryName(name) {
+// Categorias bloqueadas por nivel
+const NSFW_BLOCKED_BY_LEVEL = {
+  // Nivel 1 (Seguro): bloqueia TUDO
+  1: [
+    'Hentai', 'Ecchi', 'Echi', 'Doujin', 'Doujinshi', 'Adult', '18+', '+18', 'Uncensored', 'Mature',
+    'Smut', 'Erotic', 'Lewd', 'Porn', 'Pornographic', 'Sex', 'Sexual', 'Sexo Explicito',
+    'Anal', 'Anal Sex', 'Analingus', 'Blowjob', 'Blowjobs', 'Cum', 'Cumshot', 'Cumshots',
+    'Creampie', 'Deepthroat', 'Double Penetration', 'Fisting', 'Gangbang', 'Group Sex',
+    'Masturbation', 'Oral Sex', 'Vaginal', 'Penis', 'Pussy', 'Cock', 'Bukkake',
+    'Footjob', 'Paizuri', 'Tentacles', 'Lactation',
+    'Bdsm', 'Bondage', 'Domination', 'Submission', 'Futanari', 'Futa',
+    'Milf', 'Gyaru', 'Monster Girl', 'Monster Girls',
+    'Transformation', 'Hypnosis', 'Mind Control', 'Hypno',
+    'Pregnant', 'Pregnancy', 'Exhibitionism', 'Voyeurism',
+    'Slut', 'Whore', 'Netorare', 'NTR', 'Cuckold', 'Harem',
+    'Ugly Bastard', 'Adults Only', 'Suggestive',
+    'Incest', 'Rape', 'Sexual Violence', 'Bestiality', 'Necrophilia', 'Gore',
+    'Loli', 'Lolicon', 'Shota', 'Shotacon', 'Toddler', 'Preteen', 'Preteen Girls', 'Grooming',
+    'Yaoi', 'Yuri', 'BL', 'GL', 'Girls Love', 'Boys Love',
+    'Trap', 'Femboy', 'Crossdressing',
+    'Small Tits', 'Big Tits', 'Boobs', 'Tits', 'Amateur', 'Straight Sex', 'Hot',
+    'Ahegao', 'Areolae', 'Big Ass', 'Big Breasts', 'Big Penis', 'Breast Feeding',
+    'Cervix Penetration', 'Defloration', 'Dilf', 'Double Vaginal', 'Feminization',
+    'FFM Threesome', 'MMF Threesome', 'Gokkun', 'Impregnation', 'Nakadashi',
+    'Phone Sex', 'Prostitution', 'Rimjob', 'Schoolgirl Uniform', 'Sex Toys',
+    'Shemale', 'Dickgirl', 'Squirting', 'X Ray', 'Tomgirl', 'Armpit Sex',
+    'Anal Intercourse', 'Mind Break', 'Mind Control',
+    'Fan Service', 'Nudity', 'Full Nudity', 'Partial Nudity', 'Pantsu', 'Underwear',
+    'Sale Female', 'Sale Male', 'Female Sale', 'Male Sale', 'Sole Female', 'Sole Male',
+    'Swimsuit', 'Bath', 'Hot Spring', 'Onsen'
+  ],
+  // Nivel 2 (Moderado): bloqueia porno hardcore, permite ecchi/sugestivo
+  2: [
+    'Hentai', 'Ecchi', 'Echi', 'Doujin', 'Adult', '18+', '+18', 'Uncensored',
+    'Smut', 'Porn', 'Pornographic', 'Sex', 'Sexual', 'Sexo Explicito',
+    'Anal', 'Anal Sex', 'Analingus', 'Blowjob', 'Blowjobs', 'Cum', 'Cumshot', 'Cumshots',
+    'Creampie', 'Deepthroat', 'Double Penetration', 'Fisting', 'Gangbang', 'Group Sex',
+    'Masturbation', 'Oral Sex', 'Vaginal', 'Penis', 'Pussy', 'Cock', 'Bukkake',
+    'Footjob', 'Paizuri', 'Tentacles', 'Lactation',
+    'Bdsm', 'Bondage', 'Domination', 'Submission', 'Futanari', 'Futa',
+    'Netorare', 'NTR', 'Cuckold',
+    'Incest', 'Rape', 'Sexual Violence', 'Bestiality', 'Necrophilia',
+    'Loli', 'Lolicon', 'Shota', 'Shotacon', 'Toddler', 'Preteen', 'Preteen Girls', 'Grooming',
+    'Slut', 'Whore', 'Ugly Bastard', 'Adults Only',
+    'Ahegao', 'Areolae', 'Big Ass', 'Big Breasts', 'Big Penis', 'Breast Feeding',
+    'Cervix Penetration', 'Defloration', 'Dilf', 'Double Vaginal', 'Feminization',
+    'FFM Threesome', 'MMF Threesome', 'Gokkun', 'Impregnation', 'Nakadashi',
+    'Phone Sex', 'Prostitution', 'Rimjob', 'Schoolgirl Uniform', 'Sex Toys',
+    'Shemale', 'Dickgirl', 'Squirting', 'X Ray', 'Tomgirl', 'Armpit Sex',
+    'Anal Intercourse', 'Mind Break', 'Mind Control',
+    'Small Tits', 'Big Tits', 'Boobs', 'Tits', 'Amateur', 'Straight Sex',
+    'Sale Female', 'Sale Male', 'Female Sale', 'Male Sale', 'Sole Female', 'Sole Male',
+    'Full Nudity'
+  ],
+  // Nivel 3 (Livre): bloqueia nada (ou conteudo ilegal extremo)
+  3: [
+    'Loli', 'Lolicon', 'Shota', 'Shotacon', 'Toddler', 'Preteen', 'Preteen Girls', 'Grooming',
+    'Bestiality', 'Necrophilia'
+  ]
+};
+
+const NSFW_BLOCKED_BY_LEVEL_NORMALIZED = Object.fromEntries(
+  Object.entries(NSFW_BLOCKED_BY_LEVEL).map(([level, tokens]) => [
+    level,
+    Array.from(
+      new Set((Array.isArray(tokens) ? tokens : []).map((token) => normalizeGenreToken(token)).filter(Boolean))
+    )
+  ])
+);
+const NSFW_EXTRA_GENRE_TOKENS_NORMALIZED = Array.from(
+  new Set(NSFW_EXTRA_GENRE_TOKENS.map((token) => normalizeGenreToken(token)).filter(Boolean))
+);
+
+function matchesNsfwToken(normalizedValue, token) {
+  const value = String(normalizedValue || '').trim();
+  const target = String(token || '').trim();
+  if (!value || !target) return false;
+  if (value === target) return true;
+  if (target.includes(' ')) return value.includes(target);
+  return ` ${value} `.includes(` ${target} `);
+}
+
+function getNsfwBlockedGenres(level) {
+  const safeLevel = Number(level) || 1;
+  return NSFW_BLOCKED_BY_LEVEL_NORMALIZED[safeLevel] || NSFW_BLOCKED_BY_LEVEL_NORMALIZED[1];
+}
+
+function normalizeGenreWithSymbolHints(value) {
+  const raw = String(value || '');
+  if (!raw) return '';
+  return normalizeGenreToken(
+    raw
+      .replace(/[♀♂◊]/g, ' ')
+  );
+}
+
+function isNsfwCategoryName(name, level = 1) {
   if (!name) return false;
-  const lower = String(name).toLowerCase();
-  return NSFW_CATEGORIES.some(nsfw => lower.includes(nsfw.toLowerCase()));
+  const raw = String(name || '').trim();
+  if (!raw) return false;
+  const safeLevel = Math.max(1, Math.min(3, Number(level) || 1));
+  if (safeLevel < 3 && NSFW_MARKER_REGEX.test(raw)) return true;
+
+  const normalizedBase = normalizeGenreToken(raw);
+  const normalizedHinted = normalizeGenreWithSymbolHints(raw);
+  const normalizedVariants = Array.from(new Set([normalizedBase, normalizedHinted].filter(Boolean)));
+  if (normalizedVariants.length === 0) return false;
+
+  const blocked = getNsfwBlockedGenres(safeLevel);
+  if (blocked.some((nsfw) => normalizedVariants.some((variant) => matchesNsfwToken(variant, nsfw)))) return true;
+
+  if (safeLevel >= 3) return false;
+  return NSFW_EXTRA_GENRE_TOKENS_NORMALIZED.some(
+    (token) => normalizedVariants.some((variant) => matchesNsfwToken(variant, token))
+  );
 }
 
 function getUserNsfwProtection(userId) {
-  if (!userId) return 1;
-  ensureUserPreference(userId);
-  const row = db.prepare('SELECT nsfw_protection FROM user_preferences WHERE user_id = ?').get(userId);
-  return row?.nsfw_protection ?? 1;
+  const targetUserId = resolveExistingUserId(userId);
+  if (!targetUserId) return 1;
+  ensureUserPreference(targetUserId);
+  const row = db.prepare('SELECT nsfw_protection FROM user_preferences WHERE user_id = ?').get(targetUserId);
+  const val = Number(row?.nsfw_protection) || 1;
+  return Math.max(1, Math.min(3, val));
 }
 
 function setUserNsfwProtection(userId, value) {
-  if (!userId) return;
-  ensureUserPreference(userId);
+  const targetUserId = resolveExistingUserId(userId);
+  if (!targetUserId) return;
+  ensureUserPreference(targetUserId);
+  const level = Math.max(1, Math.min(3, Number(value) || 1));
   db.prepare(`
     UPDATE user_preferences SET nsfw_protection = ?, updated_at = datetime('now') WHERE user_id = ?
-  `).run(value ? 1 : 0, userId);
+  `).run(level, targetUserId);
 }
+
+function buildNsfwGenreFilter(userId) {
+  const level = getUserNsfwProtection(userId);
+  const nsfwFlagClause = level < 3 ? 'AND (m.is_nsfw = 0 OR m.is_nsfw IS NULL)' : '';
+  const blocked = getNsfwBlockedGenres(level);
+  
+  if (blocked.length === 0) return { clause: `1=1 ${nsfwFlagClause}`, params: [] };
+
+  const likeClauses = blocked.map(() => "(' ' || lower(c.name) || ' ') NOT LIKE ?");
+  const params = blocked.map((token) => `% ${token} %`);
+  
+  // Note: Since this is used in JOIN, we need to ensure the manga-level NSFW flag is checked if we have a way to associate it.
+  // Actually, a safer way here is to check manga status.
+  return { 
+    clause: `(${likeClauses.join(' AND ')}) ${nsfwFlagClause}`, 
+    params 
+  };
+}
+
+// Mantida para backward compat (sync ainda usa pra marcar is_nsfw)
+const NSFW_CATEGORIES = NSFW_BLOCKED_BY_LEVEL[1];
 
 function buildLanguagePreference(primary) {
   const normalizedPrimary = normalizeProfileLanguage(primary, 'pt-br');
@@ -1736,23 +1359,36 @@ function appendLanguageFilter(whereParts, params, language, alias = 'm') {
   const target = normalizeProfileLanguage(normalized, '');
   if (!target) return;
 
-  if (target === 'pt-br') {
+  // Mapa de idiomas com variantes: idioma canônico → lista de valores aceitos no banco
+  const LANGUAGE_VARIANTS = {
+    'pt-br': ['pt-br', 'pt'],
+    'en': ['en', 'en-us', 'en-gb'],
+    'es': ['es', 'es-419', 'es-la', 'es-es'],
+    'zh': ['zh', 'zh-hans', 'zh-hant', 'zh-cn', 'zh-tw']
+  };
+
+  const variants = LANGUAGE_VARIANTS[target];
+  if (variants) {
+    const placeholders = variants.map(() => '?').join(', ');
     whereParts.push(`(
       EXISTS (
-        SELECT 1
-        FROM manga_languages ml
-        WHERE ml.manga_id = ${alias}.id AND ml.language = 'pt-br'
+        SELECT 1 FROM manga_languages ml
+        WHERE ml.manga_id = ${alias}.id AND ml.language IN (${placeholders})
       )
-      OR ${alias}.source_lang IN ('pt-br', 'pt')
+      OR ${alias}.source_lang IN (${placeholders})
       OR EXISTS (
-        SELECT 1
-        FROM manga_source_cache sc_lang
-        WHERE sc_lang.manga_id = ${alias}.id AND sc_lang.source_lang IN ('pt-br', 'pt') AND sc_lang.chapter_count > 0
+        SELECT 1 FROM manga_source_cache sc_lang
+        WHERE sc_lang.manga_id = ${alias}.id
+          AND sc_lang.source_lang IN (${placeholders})
+          AND sc_lang.chapter_count > 0
       )
     )`);
+    // Cada bloco IN precisa da lista completa de variantes
+    params.push(...variants, ...variants, ...variants);
     return;
   }
 
+  // Fallback para idiomas sem variantes mapeadas: busca exata
   whereParts.push(`(
     EXISTS (
       SELECT 1
@@ -1812,6 +1448,17 @@ function buildImageProxyUrl(value) {
 function isLocalOrPrivateHost(hostname) {
   const host = String(hostname || '').trim().toLowerCase();
   if (!host) return true;
+
+  // Allow localhost/private IPs if specifically configured in environment
+  const allowed = [
+    process.env.SUWAYOMI_BASE,
+    process.env.MANGADEX_BASE
+  ].filter(Boolean).map(url => {
+    try { return new URL(url).hostname.toLowerCase(); } catch { return null; }
+  });
+
+  if (allowed.includes(host)) return false;
+
   if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true;
 
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
@@ -1961,20 +1608,34 @@ async function fetchMangadexChapters(externalId, options = {}) {
 
 function addMangaToLibrary(userId, mangaId, sourceMeta = {}) {
   const normalizedMeta = normalizeSourceMetadata(sourceMeta);
+  const mangaRow = db.prepare('SELECT total_chapters FROM mangas WHERE id = ?').get(mangaId);
+  const baselineTotalChapters = Math.max(0, Number(mangaRow?.total_chapters) || 0);
   db.prepare(`
-    INSERT OR IGNORE INTO library_entries (user_id, manga_id, status, current_chapter, last_page)
-    VALUES (?, ?, 'reading', 1, 1)
-  `).run(userId, mangaId);
+    INSERT OR IGNORE INTO library_entries (
+      user_id,
+      manga_id,
+      status,
+      current_chapter,
+      last_page,
+      tracked_total_chapters
+    )
+    VALUES (?, ?, 'reading', 1, 1, ?)
+  `).run(userId, mangaId, baselineTotalChapters);
 
   db.prepare(`
     UPDATE library_entries
     SET
+      tracked_total_chapters = CASE
+        WHEN tracked_total_chapters <= 0 THEN ?
+        ELSE tracked_total_chapters
+      END,
       source_id = CASE WHEN ? <> '' THEN ? ELSE source_id END,
       source_name = CASE WHEN ? <> '' THEN ? ELSE source_name END,
       source_language = CASE WHEN ? <> '' THEN ? ELSE source_language END,
       updated_at = datetime('now')
     WHERE user_id = ? AND manga_id = ?
   `).run(
+    baselineTotalChapters,
     normalizedMeta.sourceId,
     normalizedMeta.sourceId,
     normalizedMeta.sourceName,
@@ -1994,7 +1655,13 @@ function normalizeLanguageForTranslation(value, fallback = 'pt') {
 }
 
 function normalizeCommentBody(value) {
-  return String(value || '').trim().replace(/\s+/g, ' ').slice(0, 1200);
+  // Remove apenas caracteres de controle invisíveis (não printáveis), preserva Unicode completo
+  const clean = String(value || '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '') // controle invisíveis
+    .replace(/\s+/g, ' ')                               // normaliza espaços/quebras
+    .trim()
+    .substring(0, 1000);                                // limite razoável de 1000 chars
+  return sanitize(clean, false);
 }
 
 function serializeChapterCommentRow(row) {
@@ -2059,7 +1726,9 @@ function serializeUserRow(row) {
     id: row.id,
     username: row.username,
     email: row.email,
+    avatarUrl: buildAvatarUrl(row.avatar_file),
     createdAt: row.created_at,
+    lastSeenAt: row.last_seen_at,
     isAdmin: (row.is_admin === 1 || row.is_owner === 1),
     isOwner: row.is_owner === 1
   };
@@ -2067,7 +1736,7 @@ function serializeUserRow(row) {
 
 function getUserById(userId) {
   return db
-    .prepare('SELECT id, username, email, created_at, is_admin, is_owner FROM users WHERE id = ?')
+    .prepare('SELECT id, username, email, avatar_file, created_at, is_admin, is_owner FROM users WHERE id = ?')
     .get(userId);
 }
 
@@ -2081,21 +1750,6 @@ function isUserOwner(userId) {
   if (!userId) return false;
   const row = db.prepare('SELECT is_owner FROM users WHERE id = ?').get(userId);
   return row?.is_owner === 1;
-}
-
-function requireAdmin(req, res, next) {
-  if (!req.user?.userId) {
-    return res.status(401).json({ error: 'Token ausente.' });
-  }
-
-  // Se o token já tem isAdmin, podemos usar. Se não, consultamos o banco.
-  // Como atualizamos o signToken, tokens novos terão isAdmin.
-  // Para segurança total, verificamos no banco.
-  if (!isUserAdmin(req.user.userId)) {
-    return res.status(403).json({ error: 'Acesso restrito a administradores.' });
-  }
-
-  return next();
 }
 
 function requireOwner(req, res, next) {
@@ -2115,11 +1769,13 @@ function normalizeLongText(value, maxLength = 2400) {
 }
 
 function normalizeUserIdList(value) {
-  if (!Array.isArray(value)) return [];
+  const items = Array.isArray(value)
+    ? value
+    : (value === undefined || value === null || value === '' ? [] : [value]);
   const unique = new Set();
   const ids = [];
 
-  value.forEach((item) => {
+  items.forEach((item) => {
     const id = Number(item);
     if (!Number.isInteger(id) || id < 1 || unique.has(id)) return;
     unique.add(id);
@@ -2138,12 +1794,20 @@ function normalizeReportReason(value) {
     missing: 'missing_chapters',
     missing_chapters: 'missing_chapters',
     'missing-chapters': 'missing_chapters',
+    bad_quality: 'bad_quality',
+    quality: 'bad_quality',
+    low_quality: 'bad_quality',
     source_mismatch: 'source_mismatch',
     source: 'source_mismatch',
     source_incorrect: 'source_mismatch',
     wrong_source: 'source_mismatch',
     fonte_errada: 'source_mismatch',
     fonte_incorreta: 'source_mismatch',
+    spam: 'spam',
+    harassment: 'harassment',
+    ofensa: 'harassment',
+    abuse: 'harassment',
+    spoiler: 'spoiler',
     bug: 'bug',
     broken: 'bug',
     other: 'other',
@@ -2176,7 +1840,32 @@ function normalizeFeedbackCategory(value) {
   return map[normalized] || 'general';
 }
 
+function parseReportContext(rawContext) {
+  const raw = String(rawContext || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function serializeReportRow(row) {
+  const context = parseReportContext(row?.context);
+  const sourceContext = context && context.source && typeof context.source === 'object'
+    ? context.source
+    : null;
+  const reportSource = sourceContext
+    ? {
+        sourceId: String(sourceContext?.sourceId || '').trim(),
+        sourceName: String(sourceContext?.sourceName || '').trim(),
+        sourceLanguage: normalizeTesteSourceLanguage(sourceContext?.sourceLanguage || sourceContext?.sourceLang || ''),
+        chapterId: String(sourceContext?.chapterId || '').trim()
+      }
+    : null;
+
   return {
     id: row.id,
     reporterUserId: row.reporter_user_id,
@@ -2190,7 +1879,8 @@ function serializeReportRow(row) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     resolvedBy: row.resolved_by,
-    resolvedByUsername: row.resolved_by_username || null
+    resolvedByUsername: row.resolved_by_username || null,
+    reportSource
   };
 }
 
@@ -2224,7 +1914,7 @@ function getCatalogHealthStats() {
         FROM mangas
         WHERE description IS NULL
           OR TRIM(description) = ''
-          OR description = 'Sem descrição disponível.'
+          OR description = 'No description available.'
       ) AS missing_description,
       (
         SELECT COUNT(*)
@@ -2303,19 +1993,61 @@ function scoreTokenSimilarity(queryWords, candidateWords) {
         best = Math.max(best, 1);
         return;
       }
-      if (candidateWord.startsWith(queryWord) || queryWord.startsWith(candidateWord)) {
+      if (queryWord.length >= 3 && candidateWord.startsWith(queryWord)) {
         best = Math.max(best, 0.88);
         return;
       }
+      if (candidateWord.length >= 4 && queryWord.startsWith(candidateWord) && (candidateWord.length / queryWord.length) >= 0.6) {
+        best = Math.max(best, 0.85);
+        return;
+      }
       const prefix = commonPrefixLength(queryWord, candidateWord);
-      if (prefix >= 3) {
-        best = Math.max(best, 0.62 + Math.min(0.18, (prefix - 2) * 0.06));
+      if (prefix >= 4 && (prefix / Math.max(queryWord.length, candidateWord.length)) >= 0.55) {
+        best = Math.max(best, 0.62 + Math.min(0.18, (prefix - 3) * 0.06));
       }
     });
     total += best;
   });
 
   return Math.round((total / sourceWords.length) * 68);
+}
+
+function searchLevenshteinDistance(left, right) {
+  const source = String(left || '');
+  const target = String(right || '');
+  const m = source.length;
+  const n = target.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  const prev = Array.from({ length: n + 1 }, (_v, index) => index);
+  const curr = new Array(n + 1).fill(0);
+
+  for (let i = 1; i <= m; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j += 1) {
+      const cost = source[i - 1] === target[j - 1] ? 0 : 1;
+      curr[j] = Math.min(
+        prev[j] + 1,
+        curr[j - 1] + 1,
+        prev[j - 1] + cost
+      );
+    }
+    for (let j = 0; j <= n; j += 1) {
+      prev[j] = curr[j];
+    }
+  }
+
+  return prev[n];
+}
+
+function searchTextSimilarity(left, right) {
+  const source = normalizeMangaTitleKey(left);
+  const target = normalizeMangaTitleKey(right);
+  if (!source || !target) return 0;
+  if (source === target) return 1;
+  const distance = searchLevenshteinDistance(source, target);
+  return Math.max(0, 1 - (distance / Math.max(source.length, target.length)));
 }
 
 function collectSearchAliasesFromRow(row, maxDescriptionItems = 10) {
@@ -2336,7 +2068,32 @@ function collectSearchAliasesFromRow(row, maxDescriptionItems = 10) {
   return unique;
 }
 
-function scoreSearchCandidate(query, row) {
+function containsSearchWordMatch(candidate, word) {
+  const normalizedCandidate = String(candidate || '').trim();
+  const normalizedWord = String(word || '').trim();
+  if (!normalizedCandidate || !normalizedWord) return false;
+
+  const wrapped = ` ${normalizedCandidate} `;
+  if (wrapped.includes(` ${normalizedWord} `)) return true;
+
+  return normalizedWord.length >= 4 && normalizedCandidate.includes(normalizedWord);
+}
+
+function countMatchedQueryWords(queryWords, candidates) {
+  const sourceWords = Array.isArray(queryWords) ? queryWords.filter(Boolean) : [];
+  const targetCandidates = Array.isArray(candidates) ? candidates.filter(Boolean) : [];
+  if (sourceWords.length === 0 || targetCandidates.length === 0) return 0;
+
+  let matched = 0;
+  sourceWords.forEach((word) => {
+    if (targetCandidates.some((candidate) => containsSearchWordMatch(candidate, word))) {
+      matched += 1;
+    }
+  });
+  return matched;
+}
+
+function scoreSearchCandidate(query, row, preferredLanguage = '') {
   const rawQuery = String(query || '').trim();
   const normalizedQuery = normalizeMangaTitleKey(rawQuery);
   if (!rawQuery || !normalizedQuery) return 0;
@@ -2347,7 +2104,48 @@ function scoreSearchCandidate(query, row) {
   const normalizedTitle = normalizeMangaTitleKey(title);
   const normalizedAuthor = normalizeMangaTitleKey(author);
 
+  const aliases = collectSearchAliasesFromRow(row, 12);
+  const normalizedAliases = aliases
+    .map((alias) => normalizeMangaTitleKey(alias))
+    .filter(Boolean);
+
+  const queryWords = normalizedQuery.split(' ').filter(Boolean);
+  const titleWords = normalizedTitle.split(' ').filter(Boolean);
+
+  const exactTitleMatch = normalizedTitle === normalizedQuery;
+  const queryInsideTitle = normalizedTitle.includes(normalizedQuery)
+    || (normalizedTitle.length >= 4 && normalizedQuery.includes(normalizedTitle));
+  const exactAliasMatch = normalizedAliases.some((alias) => alias === normalizedQuery);
+  const queryInsideAlias = normalizedAliases.some(
+    (alias) => alias.includes(normalizedQuery) || (alias.length >= 4 && normalizedQuery.includes(alias))
+  );
+
+  const candidateTexts = [normalizedTitle, ...normalizedAliases].filter(Boolean);
+  const matchedWordCount = countMatchedQueryWords(queryWords, candidateTexts);
+  const requiredWordMatches = queryWords.length <= 1 ? 1 : Math.min(2, queryWords.length);
+  const hasWordMatch = matchedWordCount >= requiredWordMatches;
+  const includesQueryWord = queryWords.some(
+    (word) => candidateTexts.some((candidate) => containsSearchWordMatch(candidate, word))
+  );
+  const allQueryWordsMatched = queryWords.length > 1
+    && queryWords.every((word) => candidateTexts.some((candidate) => containsSearchWordMatch(candidate, word)));
+  const includesQueryText = candidateTexts.some((candidate) => candidate.includes(normalizedQuery));
+  const queryContainsCandidate = candidateTexts.some(
+    (candidate) => candidate.length >= 4 && normalizedQuery.includes(candidate)
+  );
+  const bestExactSimilarity = candidateTexts.reduce(
+    (best, candidate) => Math.max(best, searchTextSimilarity(normalizedQuery, candidate)),
+    0
+  );
+  const similarityThreshold = normalizedQuery.length <= 4
+    ? 0.9
+    : normalizedQuery.length <= 7
+      ? 0.82
+      : 0.74;
+  const hasSimilarityMatch = bestExactSimilarity >= similarityThreshold;
+
   let score = scoreTitleSimilarity(rawQuery, title);
+  let bestTitleScore = score;
 
   if (normalizedTitle.startsWith(normalizedQuery)) {
     score += 80;
@@ -2355,18 +2153,26 @@ function scoreSearchCandidate(query, row) {
     score += 45;
   }
 
+  if (score > bestTitleScore) {
+    bestTitleScore = score;
+  }
+
+  const authorMatch = normalizedAuthor.startsWith(normalizedQuery) || normalizedAuthor.includes(normalizedQuery);
   if (normalizedAuthor.startsWith(normalizedQuery)) {
     score = Math.max(score, 150);
   } else if (normalizedAuthor.includes(normalizedQuery)) {
     score = Math.max(score, 105);
   }
 
+  let titleInitialismScore = 0;
   const titleInitialism = buildInitialism(title);
   if (queryCompact.length >= 2 && titleInitialism) {
     if (titleInitialism === queryCompact) {
-      score = Math.max(score, 255);
+      titleInitialismScore = 255;
+      score = Math.max(score, titleInitialismScore);
     } else if (titleInitialism.startsWith(queryCompact)) {
-      score = Math.max(score, 192);
+      titleInitialismScore = 192;
+      score = Math.max(score, titleInitialismScore);
     }
   }
 
@@ -2379,14 +2185,12 @@ function scoreSearchCandidate(query, row) {
     }
   }
 
-  const queryWords = normalizedQuery.split(' ').filter(Boolean);
-  const titleWords = normalizedTitle.split(' ').filter(Boolean);
   const tokenScore = scoreTokenSimilarity(queryWords, titleWords);
+  let bestTokenScore = tokenScore;
   if (tokenScore > 0) {
     score += tokenScore;
   }
 
-  const aliases = collectSearchAliasesFromRow(row, 12);
   let bestAliasScore = 0;
   let bestAliasTokenScore = 0;
   let bestAliasInitialismScore = 0;
@@ -2410,6 +2214,30 @@ function scoreSearchCandidate(query, row) {
       }
     }
   });
+
+  bestTitleScore = Math.max(bestTitleScore, bestAliasScore);
+  bestTokenScore = Math.max(bestTokenScore, bestAliasTokenScore);
+
+  const hasStrongSimilarity = bestTitleScore >= 160
+    || bestTokenScore >= 52
+    || titleInitialismScore >= 192
+    || bestAliasInitialismScore >= 175
+    || hasSimilarityMatch;
+  const hasStrictTextMatch = exactTitleMatch
+    || exactAliasMatch
+    || queryInsideTitle
+    || queryInsideAlias
+    || includesQueryText
+    || queryContainsCandidate
+    || includesQueryWord
+    || allQueryWordsMatched
+    || hasWordMatch
+    || hasStrongSimilarity
+    || authorMatch;
+  if (!hasStrictTextMatch) {
+    return 0;
+  }
+
   if (bestAliasScore > 0) {
     score = Math.max(score, bestAliasScore + 28);
   }
@@ -2418,6 +2246,28 @@ function scoreSearchCandidate(query, row) {
   }
   if (bestAliasInitialismScore > 0) {
     score = Math.max(score, bestAliasInitialismScore + 22);
+  }
+  if (hasSimilarityMatch) {
+    score = Math.max(score, Math.round(150 + (bestExactSimilarity * 190)));
+  }
+
+  if (exactTitleMatch || exactAliasMatch) {
+    score = Math.max(score, 340);
+  } else if (queryInsideTitle || queryInsideAlias || includesQueryText || queryContainsCandidate) {
+    score = Math.max(score, 220);
+  } else if (allQueryWordsMatched) {
+    score = Math.max(score, 190);
+  } else if (hasWordMatch) {
+    score = Math.max(score, 150);
+  }
+
+  // Boost de idioma aplicado SOMENTE após confirmar relevância textual
+  if (preferredLanguage) {
+    const mangaLangs = String(row?.languages || row?.source_lang || '').toLowerCase();
+    const targetLang = String(preferredLanguage).toLowerCase();
+    if (mangaLangs.includes(targetLang)) {
+      score += 45;
+    }
   }
 
   return Math.max(0, Math.round(score));
@@ -2635,23 +2485,12 @@ function saveMangaAliases(mangaId, aliases = [], source = 'runtime') {
   }
 
   const normalizedSource = String(source || '').trim().slice(0, 80);
-  const insertAlias = db.prepare(`
-    INSERT INTO manga_aliases (manga_id, alias, normalized_alias, source, created_at)
-    VALUES (?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(manga_id, normalized_alias) DO UPDATE SET
-      alias = excluded.alias,
-      source = CASE
-        WHEN excluded.source <> '' THEN excluded.source
-        ELSE manga_aliases.source
-      END
-  `);
-
-  const tx = db.transaction((items) => {
+  const tx = mangaRepository.transaction((items) => {
     items.forEach((alias) => {
       const value = String(alias || '').replace(/\s+/g, ' ').trim();
       const normalizedAlias = normalizeMangaTitleKey(value);
       if (!value || value.length < 2 || !normalizedAlias) return;
-      insertAlias.run(targetMangaId, value.slice(0, 220), normalizedAlias, normalizedSource);
+      mangaRepository.upsertMangaAlias(targetMangaId, value.slice(0, 220), normalizedAlias, normalizedSource);
     });
   });
   tx(aliases);
@@ -2662,15 +2501,7 @@ function getMangaAliases(mangaId, limit = 24) {
   if (!Number.isInteger(targetMangaId) || targetMangaId < 1) return [];
 
   const safeLimit = Math.max(1, Math.min(80, Number(limit) || 24));
-  const rows = db
-    .prepare(`
-      SELECT alias, normalized_alias
-      FROM manga_aliases
-      WHERE manga_id = ?
-      ORDER BY created_at DESC
-      LIMIT ${safeLimit}
-    `)
-    .all(targetMangaId);
+  const rows = mangaRepository.listMangaAliasesByMangaId(targetMangaId, safeLimit);
 
   return rows.map((row) => ({
     alias: String(row?.alias || '').trim(),
@@ -2679,116 +2510,132 @@ function getMangaAliases(mangaId, limit = 24) {
 }
 
 function scoreSource(main, candidate, options = {}) {
-  // Se o título principal tem prefixo [A], considera como NSFW
-  const mainTitleIsAdult = isAdultTitlePrefix(main.title);
-  const isCandidateNsfw = options?.candidateIsNsfw || isNsfwCategoryName(candidate.sourceName) || String(candidate.sourceName || '').toLowerCase().includes('hentai');
-  const mainGenres = Array.isArray(main.genres) ? main.genres : [];
-  const mainHasNsfwGenre = mainGenres.some((g) => isNsfwCategoryName(g));
+  const normalize = (value) => normalizeMangaTitleKey(String(value || '').trim());
+  const normalizeAuthor = (author) => normalize(author).replace(/\b(author|autor|unknown|desconhecido)\b/g, '').trim();
+  const NSFW_GENRES = [
+    'hentai', 'smut', 'ecchi', 'erotic', 'porn', 'adult', '18', 'yaoi', 'yuri', 'doujin',
+    'nsfw', 'uncensored', 'ahegao', 'bukkake', 'gokkun', 'nakadashi', 'deepthroat',
+    'paizuri', 'futanari', 'futa', 'shemale', 'dickgirl', 'threesome', 'mind break',
+    'sale male', 'sale female', 'male sale', 'female sale',
+    'mind control', 'defloration', 'impregnation', 'netorare', 'ntr', 'rimjob',
+    'sexual violence', 'anal intercourse', 'double penetration', 'double vaginal',
+    'breast feeding', 'lactation', 'incest', 'rape', 'sex toys'
+  ];
 
-  // Se título tem [A] mas não tem gênero Adult, bloqueia origens não-NSFW
-  if (mainTitleIsAdult && !mainHasNsfwGenre && !isCandidateNsfw) {
-    return -999;
-  }
+  const levenshtein = (left, right) => {
+    const a = String(left || '');
+    const b = String(right || '');
+    const m = a.length;
+    const n = b.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    const prev = Array.from({ length: n + 1 }, (_v, index) => index);
+    const curr = new Array(n + 1).fill(0);
+    for (let i = 1; i <= m; i += 1) {
+      curr[0] = i;
+      for (let j = 1; j <= n; j += 1) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      }
+      for (let j = 0; j <= n; j += 1) prev[j] = curr[j];
+    }
+    return prev[n];
+  };
 
-  // Se título tem [A] mas já tem gênero Adult, permite livremente
-  // Se não tem [A], usa lógica de sempre
+  const similarity = (left, right) => {
+    const a = normalize(left);
+    const b = normalize(right);
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    const dist = levenshtein(a, b);
+    return Math.max(0, 1 - (dist / Math.max(a.length, b.length)));
+  };
 
-  // Filtragem estrita de idiomas
   const supportedLangs = ['pt-br', 'en', 'es'];
-  if (!supportedLangs.includes(candidate.sourceLang)) {
-    return -999;
-  }
-
-  // Verificar se a fonte está na whitelist do admin (apenas para o provedor suwayomi)
+  if (!supportedLangs.includes(candidate.sourceLang)) return -999;
   if (candidate.provider === 'suwayomi') {
     const isEnabled = db.prepare('SELECT 1 FROM enabled_sources WHERE source_id = ? AND is_active = 1').get(candidate.sourceId);
-    if (!isEnabled) {
-      return -999;
-    }
+    if (!isEnabled) return -999;
   }
+
+  const mainGenres = Array.isArray(main.genres) ? main.genres : [];
+  const candidateGenres = Array.isArray(candidate.genres) ? candidate.genres : [];
+  const mainHasNsfwGenre = mainGenres.some((genre) => isNsfwCategoryName(genre));
+  const candidateHasNsfwGenre = candidateGenres.some((genre) => isNsfwCategoryName(genre))
+    || candidateGenres.some((genre) => NSFW_GENRES.some((token) => matchesNsfwToken(normalizeGenreToken(genre), token)))
+    || candidateGenres.some((genre) => NSFW_MARKER_REGEX.test(String(genre || '')))
+    || Boolean(options?.candidateIsNsfw);
+  if (!mainHasNsfwGenre && candidateHasNsfwGenre) return -999;
+  if (isAdultTitlePrefix(main.title) && !mainHasNsfwGenre && !candidateHasNsfwGenre) return -999;
 
   let score = 0;
-  const mainTitleKey = normalizeMangaTitleKey(main.title);
-  const candidateTitleKey = normalizeMangaTitleKey(candidate.title);
+  const titleScore = similarity(main.title, candidate.title);
+  score += titleScore * 35;
 
-  if (mainTitleKey === candidateTitleKey) {
-    score += 60;
+  const mainAliasKeys = new Set(
+    (Array.isArray(main.aliases) ? main.aliases : [])
+      .map((alias) => normalize(alias?.alias || alias))
+      .filter(Boolean)
+  );
+  const candidateTitleKey = normalize(candidate.title);
+  if (candidateTitleKey && mainAliasKeys.has(candidateTitleKey)) {
+    score += 12;
+  }
+
+  const mainAuthor = normalizeAuthor(main.author);
+  const candidateAuthor = normalizeAuthor(candidate.author);
+  const bothUnknownAuthor = !mainAuthor && !candidateAuthor;
+  if (bothUnknownAuthor) {
+    score += 0;
+  } else if (!mainAuthor || !candidateAuthor) {
+    score += 6;
+  } else if (mainAuthor === candidateAuthor) {
+    score += 30;
+  } else if (similarity(mainAuthor, candidateAuthor) >= 0.85) {
+    score += 22;
   } else {
-    // Token-based matching for non-exact titles
-    const mainTokens = mainTitleKey.split(' ').filter((t) => t.length > 1);
-    const candidateTokens = candidateTitleKey.split(' ').filter((t) => t.length > 1);
-    if (mainTokens.length > 0 && candidateTokens.length > 0) {
-      let matches = 0;
-      for (const t of mainTokens) {
-        if (candidateTokens.includes(t)) matches++;
-      }
-      const tokenScore = matches / Math.max(mainTokens.length, candidateTokens.length);
-      if (tokenScore > 0.4) {
-        score += Math.floor(tokenScore * 40);
-      } else if (tokenScore < 0.2 && !options?.ignoreLowTokenScore) {
-        // Se a correspondência de tokens for muito baixa, penaliza fortemente (evita lixo)
-        score -= 100;
-      }
+    score -= 20;
+  }
+
+  const normalizedMainGenres = new Set(mainGenres.map((genre) => normalizeGenreToken(genre)).filter(Boolean));
+  const normalizedCandidateGenres = new Set(candidateGenres.map((genre) => normalizeGenreToken(genre)).filter(Boolean));
+  if (normalizedMainGenres.size > 0 && normalizedCandidateGenres.size > 0) {
+    const intersection = Array.from(normalizedMainGenres).filter((genre) => normalizedCandidateGenres.has(genre)).length;
+    const union = new Set([...normalizedMainGenres, ...normalizedCandidateGenres]).size;
+    const jaccard = union > 0 ? intersection / union : 0;
+    score += jaccard * 25;
+  }
+
+  const mainChapters = Math.max(0, Number(main.totalChapters) || Number(main.total_chapters) || 0);
+  const candidateChapters = Math.max(0, Number(candidate.totalChapters) || Number(candidate.chapterCount) || 0);
+  if (mainChapters > 0 && candidateChapters > 0) {
+    const diff = Math.abs(mainChapters - candidateChapters);
+    if (diff === 0) score += 20;
+    else if (diff <= 2) score += 18;
+    else if (diff <= 5) score += 14;
+    else if (diff <= 10) score += 10;
+    else if (diff <= 20) score += 6;
+    else {
+      const ratio = Math.min(mainChapters, candidateChapters) / Math.max(mainChapters, candidateChapters);
+      score += Math.round(ratio * 4);
+      if (ratio < 0.25) score -= 10;
     }
   }
 
-  // Early exit for very good matches
-  if (score >= 60 && main.author && candidate.author) {
-    const mainAuthorKey = normalizeMangaTitleKey(main.author);
-    const candidateAuthorKey = normalizeMangaTitleKey(candidate.author);
-    if (mainAuthorKey === candidateAuthorKey) return score + 40;
-  }
-
-  if (Array.isArray(main.aliases) && main.aliases.length > 0) {
-    const mainAliasKeys = new Set(
-      main.aliases
-        .map((a) => normalizeMangaTitleKey(a.alias || a))
-        .filter(Boolean)
-    );
-    const candidateTitleNorm = normalizeMangaTitleKey(candidate.title);
-    if (mainAliasKeys.has(candidateTitleNorm)) {
-      score += 50;
+  if (normalize(candidate.sourceLang) && normalize(main.sourceLang)) {
+    if (normalize(candidate.sourceLang) === normalize(main.sourceLang)) {
+      score += 10;
+    } else if (new Set(['pt br', 'pt', 'en', 'es']).has(normalize(candidate.sourceLang))
+      && new Set(['pt br', 'pt', 'en', 'es']).has(normalize(main.sourceLang))) {
+      score += 6;
     }
   }
 
-  if (main.author && candidate.author) {
-    const mainAuthorKey = normalizeMangaTitleKey(main.author);
-    const candidateAuthorKey = normalizeMangaTitleKey(candidate.author);
-    if (mainAuthorKey && mainAuthorKey === candidateAuthorKey) {
-      score += 40;
-    }
+  if (titleScore < 0.45 && (!mainAuthor || !candidateAuthor || mainAuthor !== candidateAuthor)) {
+    score -= 20;
   }
 
-  const candidateGenres = Array.isArray(candidate.genres) ? candidate.genres : [];
-  if (mainGenres.length > 0 && candidateGenres.length > 0) {
-    const normalizedMainGenres = new Set(mainGenres.map((g) => normalizeGenreToken(g)));
-    const matchedGenres = candidateGenres
-      .map((g) => normalizeGenreToken(g))
-      .filter((g) => normalizedMainGenres.has(g)).length;
-    score += matchedGenres * 5;
-  }
-
-  const candidateNsfwGenres = candidateGenres.filter((g) => isNsfwCategoryName(g));
-  
-  // Regra Anti-Hentai Errado (Forte penalização se a fonte é NSFW e o mangá não é)
-  if (!mainHasNsfwGenre && (candidateNsfwGenres.length > 0 || options?.candidateIsNsfw)) {
-    return -999; 
-  }
-
-  const mainChapters = Number(main.totalChapters) || Number(main.total_chapters) || 0;
-  const candidateChapters = Number(candidate.totalChapters) || Number(candidate.chapterCount) || 0;
-  const chapterDiff = Math.abs(mainChapters - candidateChapters);
-  if (chapterDiff === 0) score += 20;
-  else if (chapterDiff < 5) score += 10;
-  else if (chapterDiff > 50) score -= 20; // Penaliza grandes discrepâncias
-
-  if (candidate.sourceLang === main.sourceLang) score += 10;
-
-  const mainCover = String(main.coverUrl || main.cover_url || '').trim();
-  const candidateCover = String(candidate.coverUrl || '').trim();
-  if (mainCover && candidateCover && mainCover === candidateCover) score += 50;
-
-  return score;
+  return Math.max(0, Math.min(100, Math.round(score)));
 }
 
 function buildSearchTermsWithAliases(title, aliases = []) {
@@ -2964,9 +2811,65 @@ async function fetchTesteSourcesMap(language = 'all') {
       id: sourceId,
       name: String(source?.name || 'Fonte Suwayomi').trim(),
       lang: normalizeTesteSourceLanguage(source?.lang || ''),
-      supportsLatest: parseBooleanLike(source?.supportsLatest, false)
+      supportsLatest: parseBooleanLike(source?.supportsLatest, false),
+      isNsfw: parseBooleanLike(source?.isNsfw, false)
     });
   });
+
+  if (normalizedLanguage === 'all' && map.size > 0) {
+    const normalizeSourceName = (value) => {
+      const key = String(value || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '');
+      return key === 'mangalivreto' || key === 'mangalivre' ? 'toonlivre' : key;
+    };
+    const currentSourcesByNameAndLanguage = new Map();
+    map.forEach((source) => {
+      const key = `${normalizeSourceName(source.name)}:${source.lang}`;
+      const matches = currentSourcesByNameAndLanguage.get(key) || [];
+      matches.push(source);
+      currentSourcesByNameAndLanguage.set(key, matches);
+    });
+    const enabledSources = db.prepare(`
+      SELECT source_id, source_name, lang, is_nsfw
+      FROM enabled_sources
+      WHERE is_active = 1
+    `).all();
+    const disableSource = db.prepare('UPDATE enabled_sources SET is_active = 0 WHERE source_id = ?');
+    const updateSource = db.prepare(`
+      UPDATE enabled_sources
+      SET source_id = ?, source_name = ?, lang = ?, is_nsfw = ?
+      WHERE source_id = ?
+    `);
+    const mergeSource = db.prepare(`
+      UPDATE enabled_sources
+      SET is_active = 1
+      WHERE source_id = ?
+    `);
+    const reconcileEnabledSources = db.transaction(() => {
+      enabledSources.forEach((enabledSource) => {
+        if (map.has(String(enabledSource.source_id))) return;
+        const key = `${normalizeSourceName(enabledSource.source_name)}:${normalizeTesteSourceLanguage(enabledSource.lang)}`;
+        const matches = currentSourcesByNameAndLanguage.get(key) || [];
+        if (matches.length !== 1) return;
+
+        const replacement = matches[0];
+        const replacementId = String(replacement.id);
+        const replacementRow = db.prepare('SELECT source_id FROM enabled_sources WHERE source_id = ?').get(replacementId);
+        const isNsfw = enabledSource.is_nsfw === 1 ? 1 : 0;
+        if (replacementRow) {
+          mergeSource.run(replacementId);
+          disableSource.run(enabledSource.source_id);
+        } else {
+          updateSource.run(replacementId, replacement.name, replacement.lang, isNsfw, enabledSource.source_id);
+        }
+      });
+    });
+    reconcileEnabledSources();
+  }
+
   return map;
 }
 
@@ -3023,6 +2926,138 @@ async function ingestSearchResultsFromTeste(searchTerm, preferredLanguage) {
     }
     if (importedIds.length >= 180) break;
   }
+
+  return importedIds;
+}
+
+const liveSearchImportCache = new Map();
+const LIVE_SEARCH_IMPORT_TTL_MS = 10 * 60 * 1000;
+
+async function searchSuwayomiLiveAndImport(searchTerm, preferredLanguage = 'pt-br') {
+  const query = String(searchTerm || '').trim();
+  const normalizedQuery = normalizeMangaTitleKey(query);
+  if (!query || normalizedQuery.length < 2) return [];
+
+  const prefLang = normalizeProfileLanguage(preferredLanguage, 'pt-br');
+  const cacheKey = `${normalizedQuery}|${prefLang}`;
+  const lastRun = liveSearchImportCache.get(cacheKey);
+  if (lastRun && Date.now() - lastRun < LIVE_SEARCH_IMPORT_TTL_MS) {
+    return [];
+  }
+  liveSearchImportCache.set(cacheKey, Date.now());
+  if (liveSearchImportCache.size > 300) {
+    const oldestKey = liveSearchImportCache.keys().next().value;
+    if (oldestKey) liveSearchImportCache.delete(oldestKey);
+  }
+
+  const enabledRows = db.prepare(`
+    SELECT es.source_id, es.source_name, es.lang, COALESCE(sh.status, 'unknown') AS health
+    FROM enabled_sources es
+    LEFT JOIN source_health sh ON sh.source_url = 'suwayomi://source/' || es.source_id
+    WHERE es.is_active = 1
+      AND COALESCE(es.provider, 'suwayomi') <> 'mangadex'
+      AND es.source_id <> 'mangadex'
+      AND COALESCE(sh.status, 'unknown') <> 'down'
+  `).all();
+
+  if (enabledRows.length === 0) return [];
+
+  // Prioriza fontes online no idioma preferido, depois multi-idioma/inglês, priorizando fontes confiáveis (MangaFire, MangaDex, MANGA Plus, Taiyō)
+  const priorityScore = (row) => {
+    let pts = 0;
+    const lang = String(row.lang || '').toLowerCase();
+    if (lang === prefLang) pts += 60;
+    else if (lang === 'all') pts += 45;
+    else if (lang === 'en') pts += 30;
+    if (row.health === 'up') pts += 35;
+    const name = String(row.source_name || '').toLowerCase();
+    if (name.includes('mangafire')) pts += 25;
+    else if (name.includes('mangadex')) pts += 22;
+    else if (name.includes('manga plus')) pts += 18;
+    else if (name.includes('taiy')) pts += 15;
+    return pts;
+  };
+
+  const selectedSources = [...enabledRows]
+    .sort((a, b) => priorityScore(b) - priorityScore(a))
+    .slice(0, 6);
+
+  const candidates = [];
+  await Promise.all(
+    selectedSources.map(async (src) => {
+      try {
+        const raw = await fetchSuwayomiJson(
+          `/source/${encodeURIComponent(src.source_id)}/search`,
+          { searchTerm: query, pageNum: 1 },
+          { ttlMs: 60_000, timeoutMs: 5500 }
+        );
+        const list = Array.isArray(raw?.mangaList) ? raw.mangaList : [];
+        for (const item of list.slice(0, 12)) {
+          const title = String(item?.title || '').trim();
+          const normTitle = normalizeMangaTitleKey(title);
+          if (!title || !normTitle) continue;
+          const sim = scoreTitleSimilarity(query, title);
+          const directMatch = normTitle.includes(normalizedQuery) || (normTitle.length >= 4 && normalizedQuery.includes(normTitle));
+          if (!directMatch && sim < 95) continue;
+          candidates.push({
+            item,
+            source: src,
+            normTitle,
+            score: (directMatch ? 200 : 0) + sim + (String(src.lang).toLowerCase() === prefLang ? 40 : 0)
+          });
+        }
+      } catch {
+        // Fonte individual é best-effort
+      }
+    })
+  );
+
+  if (candidates.length === 0) return [];
+
+  candidates.sort((a, b) => b.score - a.score);
+  const picked = [];
+  const seenKeys = new Set();
+  for (const c of candidates) {
+    const key = `${c.source.source_id}|${c.normTitle}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    picked.push(c);
+    if (picked.length >= 8) break;
+  }
+
+  const importedIds = [];
+  await Promise.all(
+    picked.map(async ({ item, source }) => {
+      const extId = String(item?.id || '').trim();
+      if (!extId) return;
+      let detail = item;
+      try {
+        const fetched = await fetchSuwayomiJson(
+          `/manga/${encodeURIComponent(extId)}`,
+          { onlineFetch: true },
+          { ttlMs: 120_000, timeoutMs: 4500 }
+        );
+        if (fetched && fetched.title) detail = fetched;
+      } catch {
+        // Usa dados básicos se onlineFetch falhar
+      }
+
+      const formatted = formatSuwayomiManga(detail, {
+        id: source.source_id,
+        name: source.source_name,
+        lang: source.lang
+      });
+      if (!Array.isArray(formatted.genre) || formatted.genre.length === 0) {
+        formatted.genre = ['manga'];
+      }
+      formatted.chapters = [1];
+      const effectiveLang = source.lang === 'all' ? prefLang : (source.lang || prefLang);
+      const mangaId = upsertSuwayomiManga(formatted, effectiveLang);
+      if (Number.isInteger(mangaId) && mangaId > 0) {
+        importedIds.push(mangaId);
+      }
+    })
+  );
 
   return importedIds;
 }
@@ -3253,122 +3288,8 @@ function pickLocalizedTitle(titleObj) {
 
 function upsertMangaOrigin(mangaId, sourceName, sourceUrl, externalId) {
   if (!Number.isInteger(Number(mangaId)) || !externalId) return;
-  db.prepare(`
-    INSERT INTO manga_origins (manga_id, source_name, source_url, external_id, imported_at)
-    VALUES (?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(source_url, external_id) DO UPDATE SET
-      manga_id = excluded.manga_id,
-      source_name = excluded.source_name,
-      imported_at = excluded.imported_at
-  `).run(mangaId, sourceName || 'Fonte externa', sourceUrl || '', String(externalId));
+  mangaRepository.upsertMangaOrigin(mangaId, sourceName, sourceUrl, externalId);
 }
-
-app.post('/api/auth/register', async (req, res) => {
-  const { username, email, password } = req.body || {};
-  const preferredLanguage = normalizeProfileLanguage(req.body?.preferredLanguage, 'pt-br');
-  const clientIp = getRequestIp(req);
-
-  if (!username || !email || !password) {
-    return res.status(400).json({ error: 'Preencha username, email e senha.' });
-  }
-
-  if (password.length < 8 || !/[a-z]/i.test(password) || !/\d/.test(password)) {
-    return res.status(400).json({ error: 'Senha deve ter ao menos 8 caracteres, com letras e números.' });
-  }
-
-  const normalizedEmail = String(email).trim().toLowerCase();
-  const normalizedUsername = String(username).trim();
-
-  const existing = db
-    .prepare('SELECT id FROM users WHERE email = ? OR username = ?')
-    .get(normalizedEmail, normalizedUsername);
-  if (existing) {
-    return res.status(409).json({ error: 'Email ou username já cadastrado.' });
-  }
-
-  const passwordHash = await bcrypt.hash(password, 10);
-  const result = db
-    .prepare('INSERT INTO users (username, email, password_hash, last_ip) VALUES (?, ?, ?, ?)')
-    .run(normalizedUsername, normalizedEmail, passwordHash, normalizeIpAddress(clientIp) || null);
-
-  const userId = Number(result.lastInsertRowid);
-  ensureUserPreference(userId);
-  if (PROFILE_LANGUAGES.has(preferredLanguage)) {
-    db.prepare(`
-      UPDATE user_preferences
-      SET preferred_language = ?, updated_at = datetime('now')
-      WHERE user_id = ?
-    `).run(preferredLanguage, userId);
-  }
-
-  const user = db.prepare('SELECT id, username, email, is_admin, created_at FROM users WHERE id = ?').get(userId);
-  const token = signToken(user);
-
-  return res.status(201).json({
-    token,
-    user: {
-      ...serializeUserRow(user),
-      preferredLanguage
-    }
-  });
-});
-
-app.post('/api/auth/login', async (req, res) => {
-  const { email, password } = req.body || {};
-  const clientIp = getRequestIp(req);
-  const now = Date.now();
-  const attemptKey = getAuthAttemptKey(clientIp, email);
-  const attemptState = getAuthAttemptState(attemptKey, now);
-
-  if (attemptState.lockedUntil > now) {
-    const retryAfterSeconds = Math.max(1, Math.ceil((attemptState.lockedUntil - now) / 1000));
-    res.setHeader('Retry-After', String(retryAfterSeconds));
-    return res.status(429).json({
-      error: `Muitas tentativas de login. Tente novamente em ${retryAfterSeconds}s.`
-    });
-  }
-
-  if (!email || !password) {
-    return res.status(400).json({ error: 'Preencha email e senha.' });
-  }
-
-  const normalizedEmail = String(email).trim().toLowerCase();
-  const userRow = db.prepare('SELECT * FROM users WHERE email = ?').get(normalizedEmail);
-  if (!userRow) {
-    registerAuthFailure(attemptKey, now);
-    return res.status(401).json({ error: 'Credenciais inválidas.' });
-  }
-
-  const valid = await bcrypt.compare(password, userRow.password_hash);
-  if (!valid) {
-    registerAuthFailure(attemptKey, now);
-    return res.status(401).json({ error: 'Credenciais inválidas.' });
-  }
-
-  clearAuthFailures(attemptKey);
-  ensureUserPreference(userRow.id);
-  touchUserLastIp(userRow.id, clientIp);
-
-  const user = {
-    id: userRow.id,
-    username: userRow.username,
-    email: userRow.email,
-    is_admin: userRow.is_admin,
-    is_owner: userRow.is_owner
-  };
-
-  const token = signToken(user);
-  return res.json({
-    token,
-    user: {
-      id: userRow.id,
-      username: userRow.username,
-      email: userRow.email,
-      isAdmin: (userRow.is_admin === 1 || userRow.is_owner === 1),
-      isOwner: userRow.is_owner === 1
-    }
-  });
-});
 
 app.get('/api/suwayomi-sources', requireAuth, requireOwner, async (req, res) => {
   try {
@@ -3385,14 +3306,6 @@ app.get('/api/suwayomi-sources', requireAuth, requireOwner, async (req, res) => 
         return ['pt-br', 'en', 'es'].includes(lang);
       })
       .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
-
-    // Adicionar MangaDex manualmente como opção nativa
-    sources.unshift({
-      id: 'mangadex',
-      name: 'MangaDex (Nativo)',
-      lang: 'all',
-      provider: 'mangadex'
-    });
 
     return res.json({ sources });
   } catch (err) {
@@ -3420,46 +3333,7 @@ app.get('/api/admin/sources/:sourceId/remote-search', requireAuth, requireOwner,
 
   try {
     if (sourceId === 'mangadex') {
-      const params = new URLSearchParams();
-      params.set('limit', '20');
-      params.set('offset', String((page - 1) * 20));
-      params.set('includes[]', 'cover_art');
-      params.append('includes[]', 'author');
-      params.set('hasAvailableChapters', 'true');
-      params.set('contentRating[]', 'safe');
-      params.append('contentRating[]', 'suggestive');
-
-      if (search) {
-        params.set('title', search);
-        params.set('order[relevance]', 'desc');
-      } else {
-        params.set('order[followedCount]', 'desc');
-      }
-
-      const mdUrl = `https://api.mangadex.org/manga?${params.toString()}`;
-      const payload = await fetchJson(mdUrl, {
-        cacheKey: `mangadex:admin-remote:${mdUrl}`,
-        ttlMs: 2 * 60 * 1000
-      });
-
-      const mangas = (payload?.data || []).map((item) => {
-        const attrs = item.attributes || {};
-        const authorObj = (item.relationships || []).find((r) => r.type === 'author');
-        const coverObj = (item.relationships || []).find((r) => r.type === 'cover_art');
-        const fileName = coverObj?.attributes?.fileName;
-        const coverUrl = fileName ? `https://uploads.mangadex.org/covers/${item.id}/${fileName}.256.jpg` : null;
-
-        return {
-          id: item.id,
-          title: pickLocalizedTitle(attrs.title),
-          coverUrl,
-          author: authorObj?.attributes?.name || 'Autor desconhecido',
-          sourceId: 'mangadex',
-          sourceName: 'MangaDex'
-        };
-      });
-
-      return res.json({ mangas });
+      return res.status(410).json({ error: 'MangaDex foi removido do sistema.' });
     }
 
     const SUWAYOMI_BASE = String(process.env.SUWAYOMI_BASE || 'http://127.0.0.1:4567').replace(/\/+$/, '');
@@ -3479,7 +3353,6 @@ app.get('/api/admin/sources/:sourceId/remote-search', requireAuth, requireOwner,
       const rawResults = payload.mangaList || payload.results || payload.mangas || payload.data || (Array.isArray(payload) ? payload : []);
       const results = Array.isArray(rawResults) ? rawResults : [];
       
-      console.log(`[admin:remote-search] Fonte ${sourceId}: detectados ${results.length} itens.`);
 
       return res.json({
         mangas: results.map(item => {
@@ -3493,7 +3366,7 @@ app.get('/api/admin/sources/:sourceId/remote-search', requireAuth, requireOwner,
           }
           return {
             id: mId,
-            title: item.title || 'Título desconhecido',
+            title: item.title || 'Unknown title',
             coverUrl,
             author: item.author || '',
             genres: Array.isArray(item.genre) ? item.genre : [],
@@ -3513,10 +3386,10 @@ app.get('/api/admin/sources/:sourceId/remote-search', requireAuth, requireOwner,
 });
 
 function syncSpecificSource(sourceId) {
+  if (String(sourceId || '').trim() === 'mangadex') return;
   const projectRoot = path.join(__dirname, '..');
   const scriptPath = path.join(projectRoot, 'scripts', 'sync-mihon-repos.js');
   
-  console.log(`[sync:background] Iniciando sincronização em background para a fonte: ${sourceId}`);
   
   const child = spawn(process.execPath, [scriptPath, '--source', sourceId], {
     cwd: projectRoot,
@@ -3531,84 +3404,252 @@ function syncSpecificSource(sourceId) {
   child.unref();
 }
 
+function readRawMangaChapterCount(rawManga) {
+  if (!rawManga || typeof rawManga !== 'object') return 0;
+  const directCount = Number(rawManga.chapterCount ?? rawManga.totalChapters);
+  if (Number.isFinite(directCount) && directCount > 0) return Math.round(directCount);
+  if (Array.isArray(rawManga.chapters) && rawManga.chapters.length > 0) {
+    return rawManga.chapters.length;
+  }
+  return 0;
+}
+
+async function checkSourceHasAvailableChapters(sourceId) {
+  const targetSourceId = String(sourceId || '').trim();
+  if (!targetSourceId) {
+    return {
+      hasAvailableChapters: false,
+      reason: 'invalid_source'
+    };
+  }
+
+  let popularPayload;
+  try {
+    popularPayload = await fetchSuwayomiJson(
+      `/source/${encodeURIComponent(targetSourceId)}/popular/1`,
+      null,
+      {
+        ttlMs: 15_000,
+        skipCache: true,
+        timeoutMs: 12_000
+      }
+    );
+  } catch (error) {
+    return {
+      hasAvailableChapters: false,
+      reason: 'popular_unavailable',
+      error: String(error?.message || error)
+    };
+  }
+
+  const mangaList = Array.isArray(popularPayload?.mangaList) ? popularPayload.mangaList : [];
+  if (mangaList.length === 0) {
+    return {
+      hasAvailableChapters: false,
+      reason: 'empty_catalog'
+    };
+  }
+
+  if (mangaList.some((item) => readRawMangaChapterCount(item) > 0)) {
+    return {
+      hasAvailableChapters: true,
+      reason: 'chapter_count_metadata'
+    };
+  }
+
+  const probeIds = mangaList
+    .map((item) => String(item?.id || '').trim())
+    .filter(Boolean)
+    .slice(0, SOURCE_CHAPTER_PROBE_MAX_MANGAS);
+
+  if (probeIds.length === 0) {
+    return {
+      hasAvailableChapters: false,
+      reason: 'missing_manga_ids'
+    };
+  }
+
+  let successfulProbes = 0;
+  let lastProbeError = '';
+
+  for (const mangaExternalId of probeIds) {
+    try {
+      const chaptersPayload = await fetchSuwayomiMangaChapters(mangaExternalId, 'desc', { skipCache: true });
+      successfulProbes += 1;
+      const chapters = Array.isArray(chaptersPayload?.chapters) ? chaptersPayload.chapters : [];
+      if (chapters.length > 0) {
+        return {
+          hasAvailableChapters: true,
+          reason: 'chapter_probe',
+          checkedMangaId: mangaExternalId
+        };
+      }
+    } catch (error) {
+      lastProbeError = String(error?.message || error);
+    }
+  }
+
+  if (successfulProbes === 0) {
+    return {
+      hasAvailableChapters: false,
+      reason: 'chapter_probe_failed',
+      error: lastProbeError
+    };
+  }
+
+  return {
+    hasAvailableChapters: false,
+    reason: 'no_chapters'
+  };
+}
+
 function removeSourceData(source) {
   if (!source) return;
   const { source_id: sourceId, provider } = source;
 
-  if (provider === 'mangadex' || sourceId === 'mangadex' || sourceId === '1') {
-    db.prepare('DELETE FROM manga_origins WHERE source_url LIKE ? OR source_name = ?').run('%mangadex.org%', 'MangaDex');
-    db.prepare('DELETE FROM manga_source_cache WHERE provider = ?').run('mangadex');
-    db.prepare('DELETE FROM manga_chapters_cache WHERE source_key LIKE ?').run('md:%');
-  } else {
-    const sourceUrl = `suwayomi://source/${sourceId}`;
-    db.prepare('DELETE FROM manga_origins WHERE source_url = ? OR source_url LIKE ?').run(sourceUrl, `%/${sourceId}`);
-    db.prepare('DELETE FROM manga_source_cache WHERE source_id = ?').run(sourceId);
-    db.prepare('DELETE FROM manga_chapters_cache WHERE source_key LIKE ?').run(`sw:${sourceId}:%`);
-    
-    // Limpa referências de capítulos do Suwayomi que ficaram órfãs desta fonte
-    db.prepare(`
-      DELETE FROM suwayomi_chapter_refs 
-      WHERE manga_external_id NOT IN (SELECT external_id FROM manga_origins)
-    `).run();
-  }
+  if (provider === 'mangadex' || sourceId === 'mangadex' || sourceId === '1') return;
+  const sourceUrl = `suwayomi://source/${sourceId}`;
+  db.prepare('DELETE FROM manga_origins WHERE source_url = ? OR source_url LIKE ?').run(sourceUrl, `%/${sourceId}`);
+  db.prepare('DELETE FROM manga_source_cache WHERE source_id = ?').run(sourceId);
+  db.prepare('DELETE FROM manga_chapters_cache WHERE source_key LIKE ?').run(`sw:${sourceId}:%`);
+  
+  // Limpa referências de capítulos do Suwayomi que ficaram órfãs desta fonte
+  db.prepare(`
+    DELETE FROM suwayomi_chapter_refs 
+    WHERE manga_external_id NOT IN (SELECT external_id FROM manga_origins)
+  `).run();
 }
 
 function cleanupOrphanMangas() {
+  // Preserva QUALQUER mangá que possua outra origem ativa, download local pronto,
+  // ou vínculo de usuário (biblioteca, favoritos, histórico, favoritos de página, comentários, categorias ou banimento).
+  // Assim, remover uma fonte ou apagar todas as fontes para readicionar depois NUNCA apaga dados de usuários:
+  // o mangá fica oculto da busca pública até uma nova fonte ser adicionada e revincular automaticamente pelo título/aliases.
   const orphanMangas = db.prepare(`
-    SELECT id FROM mangas 
-    WHERE id NOT IN (SELECT DISTINCT manga_id FROM manga_origins)
+    SELECT m.id FROM mangas m
+    WHERE NOT EXISTS (SELECT 1 FROM manga_origins mo WHERE mo.manga_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM downloaded_mangas dm WHERE dm.manga_id = m.id AND dm.status = 'ready' AND dm.chapters_count > 0)
+      AND NOT EXISTS (SELECT 1 FROM library_entries le WHERE le.manga_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.manga_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM reading_history rh WHERE rh.manga_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM page_bookmarks pb WHERE pb.manga_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM chapter_comments cc WHERE cc.manga_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM page_comments pc WHERE pc.manga_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM user_manga_categories umc WHERE umc.manga_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM banned_mangas bm WHERE bm.manga_id = m.id)
   `).all();
 
-  if (orphanMangas.length > 0) {
-    const orphanIds = orphanMangas.map(m => m.id);
-    const placeholders = orphanIds.map(() => '?').join(',');
+  if (orphanMangas.length === 0) return;
 
-    const tablesToClean = [
-      'manga_categories',
-      'manga_languages',
-      'library_entries',
-      'favorites',
-      'reading_history',
-      'manga_aliases',
-      'manga_source_cache',
-      'page_comments',
-      'chapter_comments',
-      'page_bookmarks',
-      'user_manga_categories',
-      'banned_mangas'
-    ];
+  const tablesToClean = [
+    'manga_categories',
+    'manga_languages',
+    'manga_aliases',
+    'manga_source_cache',
+    'manga_chapters_cache',
+    'manga_origins'
+  ];
 
-    const tx = db.transaction(() => {
+  // Executa em lotes de 500 para nunca estourar o limite de parâmetros SQLite (999) ao remover muitas fontes
+  const BATCH_SIZE = 500;
+  const tx = db.transaction((ids) => {
+    for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+      const batch = ids.slice(i, i + BATCH_SIZE);
+      const placeholders = batch.map(() => '?').join(',');
       for (const table of tablesToClean) {
         try {
-          db.prepare(`DELETE FROM ${table} WHERE manga_id IN (${placeholders})`).run(...orphanIds);
-        } catch (err) {
+          db.prepare(`DELETE FROM ${table} WHERE manga_id IN (${placeholders})`).run(...batch);
+        } catch {
           // Silencioso se a tabela/coluna não existir
         }
       }
-      db.prepare(`DELETE FROM mangas WHERE id IN (${placeholders})`).run(...orphanIds);
-    });
-    tx();
-
-    console.log(`[admin:cleanup] Removidos ${orphanIds.length} mangás órfãos das tabelas secundárias e da tabela principal.`);
-  }
+      db.prepare(`DELETE FROM mangas WHERE id IN (${placeholders})`).run(...batch);
+    }
+  });
+  tx(orphanMangas.map((m) => m.id));
 }
-
 app.get('/api/admin/sources/remote', requireAuth, requireOwner, async (req, res) => {
   try {
-    const sources = await fetchSuwayomiSources('all');
-    return res.json({ sources });
+    const d = await fetchSuwayomiSources('all');
+    return res.json({ sources: d.sources || [] });
   } catch (error) {
     return res.status(502).json({ error: `Falha ao listar fontes remotas: ${error.message}` });
   }
 });
 
-app.get('/api/sources/enabled', requireAuth, (req, res) => {
+app.get('/api/admin/extensions', requireAuth, requireOwner, async (req, res) => {
+  try {
+    const raw = await fetchSuwayomiJson('/extension/list', null, { ttlMs: 0, timeoutMs: 25000 });
+    const list = (Array.isArray(raw) ? raw : []).map((ext) => ({
+      pkgName: String(ext?.pkgName || '').trim(),
+      name: String(ext?.name || '').trim(),
+      lang: String(ext?.lang || '').trim().toLowerCase(),
+      versionName: String(ext?.versionName || '').trim(),
+      isNsfw: Boolean(ext?.isNsfw),
+      installed: Boolean(ext?.installed),
+      hasUpdate: Boolean(ext?.hasUpdate),
+      obsolete: Boolean(ext?.obsolete),
+      repo: String(ext?.repo || '').trim()
+    })).filter((ext) => ext.pkgName && ext.name);
+
+    list.sort((a, b) => {
+      if (a.installed !== b.installed) return a.installed ? -1 : 1;
+      if (a.hasUpdate !== b.hasUpdate) return a.hasUpdate ? -1 : 1;
+      return a.name.localeCompare(b.name, 'pt-BR');
+    });
+
+    return res.json({ extensions: list });
+  } catch (error) {
+    return res.status(502).json({ error: `Falha ao listar extensões do Suwayomi/Mihon: ${error.message}` });
+  }
+});
+
+app.post('/api/admin/extensions/:action', requireAuth, requireOwner, async (req, res) => {
+  const action = String(req.params.action || '').trim().toLowerCase();
+  if (!['install', 'update', 'uninstall'].includes(action)) {
+    return res.status(400).json({ error: 'Ação inválida. Use install, update ou uninstall.' });
+  }
+  const pkgName = String(req.body?.pkgName || '').trim();
+  if (!pkgName || !/^[a-zA-Z0-9._-]+$/.test(pkgName)) {
+    return res.status(400).json({ error: 'pkgName inválido.' });
+  }
+
+  try {
+    const targetUrl = buildSuwayomiUrl(`/extension/${action}/${encodeURIComponent(pkgName)}`);
+    const resp = await fetch(targetUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(45000)
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => '');
+      return res.status(502).json({ error: `Suwayomi retornou HTTP ${resp.status}: ${text.slice(0, 200)}` });
+    }
+    if (externalJsonCache && typeof externalJsonCache.clear === 'function') {
+      externalJsonCache.clear();
+    }
+    return res.json({ success: true, action, pkgName });
+  } catch (error) {
+    return res.status(502).json({ error: `Falha ao executar ${action} na extensão: ${error.message}` });
+  }
+});
+
+app.get('/api/sources/enabled', requireAuth, requireAdmin, (req, res) => {
   const rows = db.prepare(`
-    SELECT source_id, source_name, lang, provider
-    FROM enabled_sources
-    WHERE is_active = 1
-    ORDER BY source_name ASC
+    SELECT
+      es.source_id,
+      es.source_name,
+      es.lang,
+      es.provider,
+      (
+        SELECT COUNT(*)
+        FROM manga_origins mo
+        WHERE mo.source_url = 'suwayomi://source/' || es.source_id
+      ) AS manga_count
+    FROM enabled_sources es
+    WHERE es.is_active = 1
+      AND coalesce(es.provider, 'suwayomi') <> 'mangadex'
+      AND es.source_id <> 'mangadex'
+    ORDER BY es.source_name ASC
   `).all();
   return res.json({ sources: rows });
 });
@@ -3617,33 +3658,63 @@ app.get('/api/admin/sources', requireAuth, requireOwner, (req, res) => {
   const rows = db.prepare(`
     SELECT 
       es.*,
+      COALESCE(sh.status, 'unknown') AS health_status,
+      COALESCE(sh.failure_count, 0) AS failure_count,
+      COALESCE(sh.last_error, '') AS last_error,
+      sh.last_checked_at AS health_checked_at,
       (SELECT COUNT(*) FROM manga_origins mo 
-       WHERE mo.source_url = 'suwayomi://source/' || es.source_id 
-          OR (es.source_id = 'mangadex' AND mo.source_url LIKE '%mangadex.org%')
+       WHERE mo.source_url = 'suwayomi://source/' || es.source_id
       ) as manga_count
     FROM enabled_sources es
-    ORDER BY es.source_name ASC
+    LEFT JOIN source_health sh
+      ON sh.source_url = 'suwayomi://source/' || es.source_id
+    WHERE es.is_active = 1
+      AND coalesce(es.provider, 'suwayomi') <> 'mangadex'
+      AND es.source_id <> 'mangadex'
+    ORDER BY
+      CASE COALESCE(sh.status, 'unknown')
+        WHEN 'down' THEN 0
+        WHEN 'unknown' THEN 1
+        ELSE 2
+      END,
+      es.source_name ASC
   `).all();
   return res.json({ sources: rows });
 });
 
-app.post('/api/admin/sources', requireAuth, requireOwner, (req, res) => {
-  const { sourceId, sourceName, lang, provider, isActive } = req.body;
+app.post('/api/admin/sources', requireAuth, requireOwner, async (req, res) => {
+  const { sourceId, sourceName, lang, provider, isActive, isNsfw } = req.body;
   if (!sourceId || !sourceName || !lang) return res.status(400).json({ error: 'Dados incompletos.' });
+  if (String(sourceId).trim() === 'mangadex' || String(provider || '').trim().toLowerCase() === 'mangadex') {
+    return res.status(410).json({ error: 'MangaDex foi removido do sistema.' });
+  }
+
+  const normalizedProvider = String(provider || 'suwayomi').trim().toLowerCase() || 'suwayomi';
+  if (isActive && normalizedProvider === 'suwayomi') {
+    const availability = await checkSourceHasAvailableChapters(sourceId);
+    if (!availability.hasAvailableChapters) {
+      if (availability.reason === 'popular_unavailable' || availability.reason === 'chapter_probe_failed') {
+        return res.status(502).json({
+          error: `Não foi possível validar capítulos da fonte agora (${availability.error || 'serviço indisponível'}).`
+        });
+      }
+      return res.status(422).json({ error: 'Fonte sem capítulos disponíveis. Não foi adicionada.' });
+    }
+  }
 
   const tx = db.transaction(() => {
     db.prepare(`
-      INSERT INTO enabled_sources (source_id, source_name, lang, provider, is_active)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO enabled_sources (source_id, source_name, lang, provider, is_active, is_nsfw)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(source_id) DO UPDATE SET
         source_name = excluded.source_name,
         lang = excluded.lang,
-        is_active = excluded.is_active
-    `).run(sourceId, sourceName, normalizeTesteSourceLanguage(lang), provider || 'suwayomi', isActive ? 1 : 0);
+        is_active = excluded.is_active,
+        is_nsfw = excluded.is_nsfw
+    `).run(sourceId, sourceName, normalizeTesteSourceLanguage(lang), normalizedProvider, isActive ? 1 : 0, isNsfw ? 1 : 0);
 
     if (!isActive) {
-      console.log(`[admin:sources] Desabilitando fonte ${sourceId} e limpando dados...`);
-      removeSourceData({ source_id: sourceId, provider: provider || 'suwayomi' });
+      removeSourceData({ source_id: sourceId, provider: normalizedProvider });
       cleanupOrphanMangas();
     }
   });
@@ -3657,6 +3728,73 @@ app.post('/api/admin/sources', requireAuth, requireOwner, (req, res) => {
   }
 
   return res.json({ success: true });
+});
+
+app.patch('/api/admin/sources/:sourceId', requireAuth, requireOwner, (req, res) => {
+  const { sourceId } = req.params;
+  const { isActive, isNsfw } = req.body;
+
+  const source = db.prepare('SELECT 1 FROM enabled_sources WHERE source_id = ?').get(sourceId);
+  if (!source) return res.status(404).json({ error: 'Fonte não encontrada.' });
+
+  const updates = [];
+  const params = [];
+
+  if (isActive !== undefined) {
+    updates.push('is_active = ?');
+    params.push(isActive ? 1 : 0);
+  }
+
+  if (isNsfw !== undefined) {
+    updates.push('is_nsfw = ?');
+    params.push(isNsfw ? 1 : 0);
+  }
+
+  if (updates.length === 0) return res.status(400).json({ error: 'Nada para atualizar.' });
+
+  params.push(sourceId);
+  db.prepare(`UPDATE enabled_sources SET ${updates.join(', ')} WHERE source_id = ?`).run(...params);
+
+  if (isActive === false) {
+    const s = db.prepare('SELECT provider FROM enabled_sources WHERE source_id = ?').get(sourceId);
+    removeSourceData({ source_id: sourceId, provider: s?.provider || 'suwayomi' });
+    cleanupOrphanMangas();
+  }
+
+  return res.json({ success: true });
+});
+
+app.delete('/api/admin/sources/down/all', requireAuth, requireOwner, (req, res) => {
+  const downSources = db.prepare(`
+    SELECT es.*
+    FROM enabled_sources es
+    JOIN source_health sh
+      ON sh.source_url = 'suwayomi://source/' || es.source_id
+    WHERE sh.status = 'down'
+      AND coalesce(es.provider, 'suwayomi') <> 'mangadex'
+      AND es.source_id <> 'mangadex'
+  `).all();
+
+  if (downSources.length === 0) {
+    return res.json({ success: true, removedCount: 0 });
+  }
+
+  const tx = db.transaction(() => {
+    for (const source of downSources) {
+      db.prepare('DELETE FROM enabled_sources WHERE source_id = ?').run(source.source_id);
+      removeSourceData(source);
+    }
+    cleanupOrphanMangas();
+  });
+  tx();
+
+  stopSync();
+
+  return res.json({
+    success: true,
+    removedCount: downSources.length,
+    removedNames: downSources.map((s) => s.source_name)
+  });
 });
 
 app.delete('/api/admin/sources/:sourceId', requireAuth, requireOwner, (req, res) => {
@@ -3686,37 +3824,35 @@ app.get('/api/admin/sources/:sourceId/mangas', requireAuth, requireOwner, (req, 
     FROM mangas m
     JOIN manga_origins mo ON mo.manga_id = m.id
     WHERE mo.source_url = ?
+    ORDER BY m.id DESC
     LIMIT 100
   `).all(sourceUrl);
 
-  return res.json({ mangas: rows });
+  const mangas = rows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    coverUrl: `/api/mangas/${row.id}/cover`
+  }));
+
+  return res.json({ mangas });
 });
 
-app.get('/api/auth/me', requireAuth, (req, res) => {
-  const user = getUserById(req.user.userId);
-  if (!user) {
-    return res.status(404).json({ error: 'Usuário não encontrado.' });
-  }
-
-  const preferredLanguage = getUserPreferredLanguage(req.user.userId);
-  return res.json({ user: { ...serializeUserRow(user), preferredLanguage } });
-});
-
-app.get('/api/genres', (req, res) => {
+app.get('/api/genres', attachOptionalUser, (req, res) => {
   const userId = req.user?.userId;
-  const nsfwEnabled = userId ? getNsfwProtection(userId) === 0 : false;
-  const nsfwPattern = nsfwEnabled ? '' : "AND c.name NOT LIKE '%Adult%' AND c.name NOT LIKE '%Hentai%' AND c.name NOT LIKE '%Ecchi%' AND c.name NOT LIKE '%Yaoi%' AND c.name NOT LIKE '%Yuri%' AND c.name NOT LIKE '%Smut%' AND c.name NOT LIKE '%Sexual%' AND c.name NOT LIKE '%Mature%'";
+  const nsfwFilter = userId ? buildNsfwGenreFilter(userId) : { clause: '1=1', params: [] };
 
   const genres = db
     .prepare(`
-      SELECT c.id, c.name, COUNT(mc.manga_id) AS manga_count
+      SELECT c.id, c.name, COUNT(DISTINCT mc.manga_id) AS manga_count
       FROM categories c
       LEFT JOIN manga_categories mc ON mc.category_id = c.id
-      WHERE c.name NOT GLOB '[0-9]*' AND c.name NOT GLOB '[0-9][0-9][0-9][0-9]*' ${nsfwPattern}
+      LEFT JOIN mangas m ON m.id = mc.manga_id
+      WHERE c.name NOT GLOB '[0-9]*' AND c.name NOT GLOB '[0-9][0-9][0-9][0-9]*'
+        AND ${nsfwFilter.clause}
       GROUP BY c.id
       ORDER BY c.name
     `)
-    .all()
+    .all(...nsfwFilter.params)
     .map((row) => ({
       id: row.id,
       name: row.name,
@@ -3751,7 +3887,7 @@ app.post('/api/categories', requireAuth, (req, res) => {
   const normalizedName = String(name || '').trim();
 
   if (!normalizedName) {
-    return res.status(400).json({ error: 'Nome da categoria é obrigatório.' });
+    return res.status(400).json({ error: 'Category name is required.' });
   }
 
   db.prepare('INSERT OR IGNORE INTO user_categories (user_id, name) VALUES (?, ?)').run(req.user.userId, normalizedName);
@@ -3766,25 +3902,25 @@ app.patch('/api/categories/:id', requireAuth, (req, res) => {
   const name = String(req.body?.name || '').trim();
 
   if (!Number.isInteger(categoryId)) {
-    return res.status(400).json({ error: 'ID de categoria inválido.' });
+    return res.status(400).json({ error: 'Invalid category ID.' });
   }
 
   if (!name) {
-    return res.status(400).json({ error: 'Nome da categoria é obrigatório.' });
+    return res.status(400).json({ error: 'Category name is required.' });
   }
 
   const category = db
     .prepare('SELECT id FROM user_categories WHERE id = ? AND user_id = ?')
     .get(categoryId, req.user.userId);
   if (!category) {
-    return res.status(404).json({ error: 'Categoria não encontrada.' });
+    return res.status(404).json({ error: 'Category not found.' });
   }
 
   const existingByName = db
     .prepare('SELECT id FROM user_categories WHERE user_id = ? AND name = ? AND id <> ?')
     .get(req.user.userId, name, categoryId);
   if (existingByName) {
-    return res.status(409).json({ error: 'Já existe uma categoria com esse nome.' });
+    return res.status(409).json({ error: 'A category with this name already exists.' });
   }
 
   db.prepare('UPDATE user_categories SET name = ? WHERE id = ? AND user_id = ?').run(name, categoryId, req.user.userId);
@@ -3797,18 +3933,18 @@ app.patch('/api/categories/:id', requireAuth, (req, res) => {
 app.delete('/api/categories/:id', requireAuth, (req, res) => {
   const categoryId = Number(req.params.id);
   if (!Number.isInteger(categoryId)) {
-    return res.status(400).json({ error: 'ID de categoria inválido.' });
+    return res.status(400).json({ error: 'Invalid category ID.' });
   }
 
   const exists = db
     .prepare('SELECT id FROM user_categories WHERE id = ? AND user_id = ?')
     .get(categoryId, req.user.userId);
   if (!exists) {
-    return res.status(404).json({ error: 'Categoria não encontrada.' });
+    return res.status(404).json({ error: 'Category not found.' });
   }
 
   db.prepare('DELETE FROM user_categories WHERE id = ? AND user_id = ?').run(categoryId, req.user.userId);
-  return res.json({ message: 'Categoria removida com sucesso.' });
+  return res.json({ message: 'Category removed successfully.' });
 });
 
 app.get('/api/settings', requireAuth, (req, res) => {
@@ -3856,7 +3992,7 @@ app.patch('/api/settings/language', requireAuth, (req, res) => {
   const preferredLanguage = normalizeProfileLanguage(req.body?.preferredLanguage, '');
 
   if (!preferredLanguage || !PROFILE_LANGUAGES.has(preferredLanguage)) {
-    return res.status(400).json({ error: 'Idioma inválido. Use pt-br, en ou es.' });
+    return res.status(400).json({ error: 'Invalid language. Use pt-br, en or es.' });
   }
 
   ensureUserPreference(req.user.userId);
@@ -3870,2332 +4006,24 @@ app.patch('/api/settings/language', requireAuth, (req, res) => {
 });
 
 app.patch('/api/settings/nsfw', requireAuth, (req, res) => {
-  const nsfwProtection = req.body?.nsfwProtection === true || req.body?.nsfwProtection === 1 || req.body?.nsfwProtection === 'true' ? 1 : 0;
-  setUserNsfwProtection(req.user.userId, nsfwProtection);
-  return res.json({ nsfwProtection });
+  const raw = Number(req.body?.nsfwProtection);
+  const level = Number.isInteger(raw) ? Math.max(1, Math.min(3, raw)) : 1;
+  setUserNsfwProtection(req.user.userId, level);
+  return res.json({ nsfwProtection: level });
 });
-
-app.get('/api/mangas', attachOptionalUser, async (req, res) => {
-  const search = String(req.query.search || '').trim();
-  const hasSearch = search.length >= 2;
-  const genre = getGenreFilterValue(req.query);
-  const status = String(req.query.status || '').trim();
-  const requestedLanguage = String(req.query.language || '').trim();
-  const limit = Math.max(1, Math.min(60, Number(req.query.limit) || 24));
-  const offset = Math.max(0, Number(req.query.offset) || 0);
-  const userId = req.user?.userId || -1;
-  const preferredLanguage = req.user?.userId ? getUserPreferredLanguage(req.user.userId) : 'pt-br';
-  const userNsfwProtection = req.user?.userId ? getUserNsfwProtection(req.user.userId) : 1;
-  const language = requestedLanguage === 'preferred' ? preferredLanguage : requestedLanguage;
-  await refreshSuwayomiSourceHealthSnapshot();
-
-  const userSelectParams = [userId, userId, userId];
-  const filterParams = [];
-  const whereParts = ['1=1', ...buildSavedCatalogWhereParts('m'), buildExcludedBannedMangasClause('m')];
-
-appendCategoryFilter(whereParts, filterParams, genre, 'm');
-  appendStatusFilter(whereParts, filterParams, status, 'm');
-  appendLanguageFilter(whereParts, filterParams, language, 'm');
-
-  // Advanced Filters
-  const includeGenres = String(req.query.includeGenres || '').split(',').filter(Boolean);
-  const excludeGenres = String(req.query.excludeGenres || '').split(',').filter(Boolean);
-  const filterSources = String(req.query.sources || '').split(',').filter(Boolean);
-  const strictInclude = String(req.query.strictInclude) === '1';
-
-  if (includeGenres.length > 0) {
-    if (strictInclude) {
-      includeGenres.forEach(g => {
-        whereParts.push(`EXISTS (SELECT 1 FROM manga_categories mc_inc JOIN categories c_inc ON c_inc.id = mc_inc.category_id WHERE mc_inc.manga_id = m.id AND c_inc.name = ?)`);
-        filterParams.push(g);
-      });
-    } else {
-      const placeholders = includeGenres.map(() => '?').join(',');
-      whereParts.push(`EXISTS (SELECT 1 FROM manga_categories mc_inc JOIN categories c_inc ON c_inc.id = mc_inc.category_id WHERE mc_inc.manga_id = m.id AND c_inc.name IN (${placeholders}))`);
-      filterParams.push(...includeGenres);
-    }
-  }
-
-  if (excludeGenres.length > 0) {
-    const placeholders = excludeGenres.map(() => '?').join(',');
-    whereParts.push(`NOT EXISTS (SELECT 1 FROM manga_categories mc_exc JOIN categories c_exc ON c_exc.id = mc_exc.category_id WHERE mc_exc.manga_id = m.id AND c_exc.name IN (${placeholders}))`);
-    filterParams.push(...excludeGenres);
-  }
-
-  if (filterSources.length > 0) {
-    const placeholders = filterSources.map(() => '?').join(',');
-    whereParts.push(`EXISTS (SELECT 1 FROM manga_origins mo_src WHERE mo_src.manga_id = m.id AND (mo_src.source_url LIKE 'suwayomi://source/%' AND SUBSTR(mo_src.source_url, 20) IN (${placeholders})))`);
-    filterParams.push(...filterSources);
-  }
-
-  // Filtro NSFW: usar coluna direta
-  if (userNsfwProtection) {
-    whereParts.push(`(m.is_nsfw = 0 OR m.is_nsfw IS NULL)`);
-  }
-
-  const countRow = db
-    .prepare(`
-      SELECT COUNT(DISTINCT m.id) AS total_count
-      FROM mangas m
-      WHERE ${whereParts.join(' AND ')}
-    `)
-    .get(...filterParams);
-
-  const rows = db
-    .prepare(`
-      SELECT
-        m.id,
-        m.title,
-        m.description,
-        m.author,
-        m.cover_url,
-        m.total_chapters,
-        m.publication_status,
-        m.source_lang,
-        m.chapters_consistent,
-        COALESCE(fc.favorite_count, 0) AS favorite_count,
-        (
-          SELECT GROUP_CONCAT(DISTINCT ma.alias)
-          FROM manga_aliases ma
-          WHERE ma.manga_id = m.id
-        ) AS search_aliases,
-        EXISTS(SELECT 1 FROM favorites f WHERE f.user_id = ? AND f.manga_id = m.id) AS is_favorited,
-        EXISTS(SELECT 1 FROM library_entries le WHERE le.user_id = ? AND le.manga_id = m.id) AS in_library,
-        GROUP_CONCAT(DISTINCT g.name) AS genres,
-        (
-          SELECT GROUP_CONCAT(DISTINCT uc.name)
-          FROM user_manga_categories umc
-          JOIN user_categories uc ON uc.id = umc.category_id
-          WHERE umc.manga_id = m.id AND umc.user_id = ?
-        ) AS user_categories
-      FROM mangas m
-      LEFT JOIN (
-        SELECT manga_id, COUNT(*) AS favorite_count
-        FROM favorites
-        GROUP BY manga_id
-      ) fc ON fc.manga_id = m.id
-      LEFT JOIN manga_categories mg ON mg.manga_id = m.id
-      LEFT JOIN categories g ON g.id = mg.category_id
-      WHERE ${whereParts.join(' AND ')}
-      GROUP BY m.id
-      ORDER BY COALESCE(m.last_synced_at, m.created_at) DESC, m.title ASC
-      LIMIT ? OFFSET ?
-    `)
-    .all(
-      ...userSelectParams,
-      ...filterParams,
-      hasSearch ? Math.max(500, Math.min(12000, limit * 250)) : Math.max(limit * 4, limit + 1),
-      hasSearch ? 0 : offset
-    );
-
-  let rankedRows = rows;
-  if (hasSearch) {
-    rankedRows = rows
-      .map((row) => ({
-        row,
-        score: scoreSearchCandidate(search, row)
-      }))
-      .filter((entry) => entry.score > 0)
-      .sort((a, b) => {
-        const scoreDiff = b.score - a.score;
-        if (scoreDiff !== 0) return scoreDiff;
-        const favoritesDiff = (Number(b.row?.favorite_count) || 0) - (Number(a.row?.favorite_count) || 0);
-        if (favoritesDiff !== 0) return favoritesDiff;
-        return String(a.row?.title || '').localeCompare(String(b.row?.title || ''), 'pt-BR');
-      })
-      .map((entry) => entry.row);
-  }
-
-  const deduped = dedupeMangaItems(rankedRows.map(serializeMangaRow));
-  const totalCount = hasSearch
-    ? deduped.length
-    : Math.max(0, Number(countRow?.total_count) || 0);
-  const slicedRows = hasSearch
-    ? deduped.slice(offset, offset + limit)
-    : deduped.slice(0, limit);
-  const hasMore = hasSearch
-    ? offset + slicedRows.length < totalCount
-    : offset + rows.length < totalCount || deduped.length > limit;
-  const nextOffset = hasMore
-    ? offset + slicedRows.length
-    : null;
-
-  return res.json({
-    mangas: slicedRows,
-    pagination: {
-      limit,
-      offset,
-      hasMore,
-      nextOffset
-    }
-  });
-});
-
-app.get('/api/mangas/suggestions', attachOptionalUser, async (req, res) => {
-  const query = String(req.query.q || '').trim();
-  if (query.length < 2) {
-    return res.json({ suggestions: [] });
-  }
-
-  await refreshSuwayomiSourceHealthSnapshot();
-
-  const whereParts = [...buildSavedCatalogWhereParts('m'), buildExcludedBannedMangasClause('m')];
-  const rows = db
-    .prepare(`
-      SELECT
-        m.id,
-        m.title,
-        m.author,
-        m.description,
-        COALESCE(fc.favorite_count, 0) AS favorite_count,
-        (
-          SELECT GROUP_CONCAT(DISTINCT ma.alias)
-          FROM manga_aliases ma
-          WHERE ma.manga_id = m.id
-        ) AS search_aliases
-      FROM mangas m
-      LEFT JOIN (
-        SELECT manga_id, COUNT(*) AS favorite_count
-        FROM favorites
-        GROUP BY manga_id
-      ) fc ON fc.manga_id = m.id
-      WHERE ${whereParts.join(' AND ')}
-      ORDER BY COALESCE(fc.favorite_count, 0) DESC, m.title ASC
-      LIMIT 2400
-    `)
-    .all();
-
-  const ranked = rows
-    .map((row) => ({
-      row,
-      score: scoreSearchCandidate(query, row)
-    }))
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => {
-      const scoreDiff = b.score - a.score;
-      if (scoreDiff !== 0) return scoreDiff;
-      const favoritesDiff = (Number(b.row?.favorite_count) || 0) - (Number(a.row?.favorite_count) || 0);
-      if (favoritesDiff !== 0) return favoritesDiff;
-      return String(a.row?.title || '').localeCompare(String(b.row?.title || ''), 'pt-BR');
-    });
-
-  const seen = new Set();
-  const suggestions = [];
-  ranked.forEach(({ row }) => {
-    const title = String(row?.title || '').trim();
-    if (!title || seen.has(title.toLowerCase())) return;
-    seen.add(title.toLowerCase());
-    suggestions.push(title);
-  });
-
-  const useMangadex = ENABLE_MANGADEX_FALLBACK || await isSourceEnabled('mangadex');
-  if (useMangadex && suggestions.length < 5) {
-    try {
-      const mdResults = await searchMangadexByTitle(query, 10);
-      mdResults.forEach(m => {
-        const title = (m.title || '').trim();
-        if (title && !seen.has(title.toLowerCase())) {
-          seen.add(title.toLowerCase());
-          suggestions.push(title);
-        }
-      });
-    } catch (e) {
-      // Ignorar erros na busca do mangadex
-    }
-  }
-
-  return res.json({ suggestions: suggestions.slice(0, 20) });
-});
-
-app.get('/api/mangas/recommended', attachOptionalUser, async (req, res) => {
-  const limit = Math.max(1, Math.min(40, Number(req.query.limit) || 16));
-  const random = req.query.random === '1';
-  const forceRefreshSources = String(req.query.refreshSources || '').trim() === '1';
-  await refreshSuwayomiSourceHealthSnapshot({ force: forceRefreshSources });
-  const userId = req.user?.userId || -1;
-  const mangas = buildRecommendedMangas(userId, limit, random);
-
-  return res.json({
-    mangas,
-    generatedAt: new Date().toISOString(),
-    mode: random ? 'random' : (userId > 0 ? 'latest_personalized' : 'latest')
-  });
-});
-
-app.get('/api/mangas/:id', attachOptionalUser, (req, res) => {
-  const mangaId = Number(req.params.id);
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  // Verificar se está banido
-  if (isMangaBanned(mangaId)) {
-    return res.status(404).json({ error: 'Mangá não encontrado.' });
-  }
-
-  const userId = req.user?.userId || -1;
-  const row = db
-    .prepare(`
-      SELECT
-        m.id,
-        m.title,
-        m.description,
-        m.author,
-        m.cover_url,
-        m.total_chapters,
-        m.publication_status,
-        m.source_lang,
-        m.chapters_consistent,
-        m.is_nsfw,
-        COALESCE(fc.favorite_count, 0) AS favorite_count,
-        EXISTS(SELECT 1 FROM favorites f WHERE f.user_id = ? AND f.manga_id = m.id) AS is_favorited,
-        EXISTS(SELECT 1 FROM library_entries le WHERE le.user_id = ? AND le.manga_id = m.id) AS in_library,
-        GROUP_CONCAT(DISTINCT g.name) AS genres,
-        (
-          SELECT GROUP_CONCAT(DISTINCT uc.name)
-          FROM user_manga_categories umc
-          JOIN user_categories uc ON uc.id = umc.category_id
-          WHERE umc.manga_id = m.id AND umc.user_id = ?
-        ) AS user_categories,
-        le.current_chapter,
-        le.last_page,
-        le.source_id,
-        le.source_name,
-        le.source_language,
-        le.updated_at
-      FROM mangas m
-      LEFT JOIN (
-        SELECT manga_id, COUNT(*) AS favorite_count
-        FROM favorites
-        GROUP BY manga_id
-      ) fc ON fc.manga_id = m.id
-      LEFT JOIN manga_categories mg ON mg.manga_id = m.id
-      LEFT JOIN categories g ON g.id = mg.category_id
-      LEFT JOIN library_entries le ON le.manga_id = m.id AND le.user_id = ?
-      WHERE m.id = ?
-      GROUP BY m.id
-    `)
-    .get(userId, userId, userId, userId, mangaId);
-
-  if (!row) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  const manga = {
-    ...serializeMangaRow(row),
-    progress: row.current_chapter
-      ? {
-          currentChapter: row.current_chapter,
-          lastPage: row.last_page,
-          sourceId: row.source_id || '',
-          sourceName: row.source_name || '',
-          sourceLanguage: row.source_language || row.source_lang || '',
-          updatedAt: row.updated_at
-        }
-      : null
-  };
-
-  return res.json({ manga });
-});
-
-app.get('/api/mangas/:id/chapters', attachOptionalUser, async (req, res) => {
-  const mangaId = Number(req.params.id);
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  const manga = db
-    .prepare(`
-      SELECT
-        m.id, m.title, m.author, m.description, m.total_chapters,
-        m.publication_status, m.chapters_consistent, m.cover_url, m.is_nsfw,
-        GROUP_CONCAT(DISTINCT g.name) AS genres
-      FROM mangas m
-      LEFT JOIN manga_categories mg ON mg.manga_id = m.id
-      LEFT JOIN categories g ON g.id = mg.category_id
-      WHERE m.id = ?
-      GROUP BY m.id
-    `)
-    .get(mangaId);
-  if (!manga) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  const mangaGenres = parseCategoriesString(manga.genres);
-  const mangaIsNsfwDirect = manga.is_nsfw === 1 || mangaGenres.some(g => isNsfwCategoryName(g));
-
-  const requestedMode = normalizeDetailLanguage(req.query.lang, 'preferred');
-  const requestedSourceId = String(req.query.sourceId || '').trim();
-  const allowExpandedSearch = String(req.query.checkSources || '').trim() === '1';
-  const preferredLanguage = req.user?.userId
-    ? getUserPreferredLanguage(req.user.userId)
-    : normalizeProfileLanguage(requestedMode, 'pt-br');
-  const resolvedMode = requestedMode === 'preferred' ? preferredLanguage : requestedMode;
-  const mode = SUPPORTED_DETAIL_LANGUAGES.has(resolvedMode) ? resolvedMode : preferredLanguage;
-  const targetSourceLang = normalizeTesteSourceLanguage(mapProfileLanguageToTesteLanguage(mode, 'pt'));
-
-  const responseCacheKey = `manga:${mangaId}:chapters:${mode}:${requestedSourceId || '-'}:${preferredLanguage}:${allowExpandedSearch ? '1' : '0'}`;
-  const cachedResponse = mangaChaptersResponseCache.get(responseCacheKey);
-  if (cachedResponse) {
-    return res.json(cachedResponse);
-  }
-
-  const aliasesFromDescription = extractAlternativeTitlesFromDescription(manga.description || '', 18);
-  const aliasesFromDb = getMangaAliases(mangaId, 36);
-  const allAliases = Array.from(new Set([...aliasesFromDb, ...aliasesFromDescription]));
-  if (aliasesFromDescription.length > 0) {
-    saveMangaAliases(mangaId, aliasesFromDescription, 'description');
-  }
-
-  let sourceMap = new Map();
-  try {
-    sourceMap = await fetchTesteSourcesMap('all');
-  } catch {
-    sourceMap = new Map();
-  }
-  const blockedSourceUrls = getBlockedSourceUrlSet();
-
-  const maxCandidatesToCheck = allowExpandedSearch
-    ? SUWAYOMI_DETAIL_SEARCH_EXPANDED_CANDIDATES
-    : SUWAYOMI_DETAIL_SEARCH_DEFAULT_CANDIDATES;
-
-  const candidates = [];
-  const seenCandidateIds = new Set();
-  const addSuwayomiCandidate = (input, scoreBoost = 0) => {
-    const externalId = String(input?.externalId || '').trim();
-    const sourceId = String(input?.sourceId || '').trim();
-    if (!externalId || !sourceId) return;
-
-    const candidateId = `sw:${sourceId}:${externalId}`;
-    if (seenCandidateIds.has(candidateId)) return;
-
-    const sourceUrl = `suwayomi://source/${sourceId}`;
-    if (blockedSourceUrls.has(sourceUrl)) return;
-
-    const sourceInfo = sourceMap.get(sourceId);
-    if (sourceMap.size > 0 && !sourceInfo) {
-      const fallbackName = String(input?.sourceName || `Fonte ${sourceId}`).trim() || `Fonte ${sourceId}`;
-      markSourceAsDown(sourceUrl, fallbackName, 'Fonte não encontrada no Suwayomi.');
-      blockedSourceUrls.add(sourceUrl);
-      return;
-    }
-
-    const sourceName = String(input?.sourceName || sourceInfo?.name || `Fonte ${sourceId}`).trim();
-    const sourceLang = normalizeTesteSourceLanguage(input?.sourceLang || sourceInfo?.lang || targetSourceLang || '');
-    if (sourceLang && targetSourceLang && sourceLang !== targetSourceLang) return;
-
-    const candidateIsNsfw = getExtensionSourceNsfwFlag(sourceId, sourceLang) || hasNsfwKeyword(sourceName);
-    const titleForScore = input?.candidateTitle || manga.title;
-    const authorForScore = String(input?.author || manga.author || '').trim();
-    const score = scoreSource(
-      {
-        title: manga.title,
-        author: authorForScore,
-        aliases: allAliases,
-        genres: mangaGenres,
-        totalChapters: manga.total_chapters,
-        sourceLang: targetSourceLang || '',
-        coverUrl: manga.cover_url || ''
-      },
-      {
-        title: titleForScore,
-        author: authorForScore,
-        aliases: [],
-        genres: [],
-        totalChapters: Math.max(0, Number(input?.chapterCount) || 0),
-        sourceLang,
-        sourceName,
-        sourceId,
-        provider: 'suwayomi',
-        coverUrl: ''
-      },
-      { candidateIsNsfw }
-    ) + scoreBoost;
-
-    seenCandidateIds.add(candidateId);
-    candidates.push({
-      id: candidateId,
-      provider: 'suwayomi',
-      externalId,
-      sourceId,
-      sourceName,
-      sourceLang,
-      sourceUrl,
-      score,
-      cachedChapterCount: Math.max(0, Number(input?.chapterCount) || 0)
-    });
-  };
-
-  const cachedEntries = readCachedMangaSourceEntries(mangaId, targetSourceLang, allowExpandedSearch ? 60 : 36);
-  cachedEntries.forEach((entry) => {
-    if (entry.provider !== 'suwayomi') return;
-    addSuwayomiCandidate({
-      externalId: entry.externalId,
-      sourceId: entry.sourceId,
-      sourceName: entry.sourceName,
-      sourceLang: entry.sourceLang,
-      chapterCount: entry.chapterCount
-    }, 190);
-  });
-
-  const knownOrigins = getMangaOrigins(mangaId)
-    .filter((origin) => String(origin?.source_url || '').startsWith('suwayomi://source/'));
-  for (const origin of knownOrigins) {
-    addSuwayomiCandidate({
-      externalId: String(origin.external_id || '').trim(),
-      sourceId: String(origin.source_url || '').replace('suwayomi://source/', '').trim(),
-      sourceName: origin.source_name || '',
-      sourceLang: '',
-      chapterCount: 0
-    }, 170);
-  }
-
-  const requestedSwSource = /^sw:([^:]+):(.+)$/i.exec(requestedSourceId);
-  if (requestedSwSource) {
-    addSuwayomiCandidate({
-      sourceId: requestedSwSource[1],
-      externalId: requestedSwSource[2],
-      sourceName: sourceMap.get(requestedSwSource[1])?.name || `Fonte ${requestedSwSource[1]}`,
-      sourceLang: sourceMap.get(requestedSwSource[1])?.lang || targetSourceLang
-    }, 220);
-  }
-
-  const shouldSearchByTitle = candidates.length === 0 || (!requestedSourceId && candidates.every((item) => item.score < 260));
-  if (shouldSearchByTitle) {
-    const searchTerms = buildSearchTermsWithAliases(manga.title, allAliases).slice(0, allowExpandedSearch ? 5 : 3);
-    if (searchTerms.length === 0) {
-      searchTerms.push(String(manga.title || '').trim());
-    }
-    const searchResults = [];
-    const seenSearchKey = new Set();
-    const searchLangCandidates = [];
-    if (targetSourceLang === 'en') {
-      searchLangCandidates.push('en');
-    } else if (targetSourceLang === 'es') {
-      searchLangCandidates.push('es');
-    } else {
-      searchLangCandidates.push('pt');
-    }
-    if (allowExpandedSearch && !searchLangCandidates.includes('all')) {
-      searchLangCandidates.push('all');
-    }
-    const maxSearchResults = allowExpandedSearch ? 24 : 12;
-
-    try {
-      searchLoop:
-      for (const lang of searchLangCandidates) {
-        for (const term of searchTerms) {
-          const searchPayload = await fetchTesteJson('/search', {
-            q: term,
-            page: 1,
-            lang
-          }, {
-            ttlMs: 60_000
-          });
-          const partial = Array.isArray(searchPayload?.results) ? searchPayload.results : [];
-          for (const result of partial) {
-            const key = `${result?.source_id || ''}:${result?.id || ''}`;
-            if (!key || seenSearchKey.has(key)) continue;
-            seenSearchKey.add(key);
-            searchResults.push(result);
-          }
-          if (searchResults.length >= maxSearchResults) break searchLoop;
-        }
-      }
-    } catch (error) {
-      return res.status(502).json({ error: `Falha ao pesquisar capítulos no Suwayomi: ${error.message}` });
-    }
-
-    if (searchResults.length === 0) {
-      const emptyPayload = {
-        mangaId,
-        mangaTitle: manga.title,
-        source: '',
-        selectedSourceId: '',
-        sources: [],
-        chapters: [],
-        availableLanguages: [],
-        searchInfo: {
-          checkedCandidates: 0,
-          searchedAlternatives: allowExpandedSearch,
-          fallbackToAllLanguages: false,
-          noSourcesForLanguage: true
-        }
-      };
-      mangaChaptersResponseCache.set(responseCacheKey, emptyPayload, 60_000);
-      return res.json(emptyPayload);
-    }
-
-    for (const item of searchResults) {
-      addSuwayomiCandidate({
-        externalId: String(item?.id || '').trim(),
-        sourceId: String(item?.source_id || '').trim(),
-        sourceName: item?.source_name || sourceMap.get(String(item?.source_id || '').trim())?.name || '',
-        sourceLang: normalizeTesteSourceLanguage(item?.lang || item?.source_lang || targetSourceLang),
-        candidateTitle: String(item?.title || '').trim()
-      }, 0);
-    }
-  }
-
-  candidates.sort((a, b) => {
-    const scoreDiff = b.score - a.score;
-    if (scoreDiff !== 0) return scoreDiff;
-    const cachedDiff = b.cachedChapterCount - a.cachedChapterCount;
-    if (cachedDiff !== 0) return cachedDiff;
-    return a.id.localeCompare(b.id, 'pt-BR');
-  });
-
-  let selectedCandidates = candidates.slice(0, maxCandidatesToCheck);
-  if (requestedSourceId && !selectedCandidates.find((item) => item.id === requestedSourceId)) {
-    const requestedCandidate = candidates.find((item) => item.id === requestedSourceId);
-    if (requestedCandidate) {
-      selectedCandidates = [requestedCandidate]
-        .concat(selectedCandidates.filter((item) => item.id !== requestedCandidate.id))
-        .slice(0, maxCandidatesToCheck);
-    }
-  }
-
-  const suwayomiAttempts = await Promise.all(
-    selectedCandidates.map(async (candidate) => {
-      const sourceUrl = normalizeSourceUrl(candidate?.sourceUrl || `suwayomi://source/${candidate?.sourceId || ''}`);
-      const sourceName = String(candidate?.sourceName || '').trim();
-
-      // Verificar se fonte está habilitada antes de buscar
-      const isEnabled = db.prepare('SELECT 1 FROM enabled_sources WHERE source_id = ? AND is_active = 1').get(candidate?.sourceId);
-      if (!isEnabled) {
-        return null;
-      }
-
-      // Tentar cache persistente (SQLite) primeiro
-      const cachedChapters = readCachedMangaChapters(candidate.id, candidate.externalId, 720);
-      if (Array.isArray(cachedChapters) && cachedChapters.length > 0) {
-        return {
-          candidate,
-          chapters: cachedChapters
-        };
-      }
-
-      try {
-        const payload = await fetchTesteJson(`/manga/${candidate.externalId}/chapters`, {
-          order: 'asc'
-        }, {
-          ttlMs: 90_000
-        });
-        markSourceAsUp(sourceUrl, sourceName);
-        const rawChapters = Array.isArray(payload?.chapters) ? payload.chapters : [];
-        const seenChapterIds = new Set();
-        const chapters = rawChapters
-          .map((chapter, index) => {
-            const chapterRef = String(chapter?.chapter_id || chapter?.id || '').trim();
-            if (!chapterRef) return null;
-            const chapterId = `sw:${candidate.externalId}:${chapterRef}`;
-            if (seenChapterIds.has(chapterId)) return null;
-            seenChapterIds.add(chapterId);
-
-            const chapterNumberRaw = Number(chapter?.index);
-            const chapterIndexFallback = Number(chapter?.chapter_index);
-            const fallbackChapterNumber = normalizeChapterNumber(chapterIndexFallback, index + 1);
-            const chapterNumber = normalizeChapterNumber(chapterNumberRaw, fallbackChapterNumber);
-            const rawChapterLabel = String(chapter?.index ?? '').trim();
-            const chapterLabel = normalizeChapterNumber(rawChapterLabel, 0) > 0
-              ? rawChapterLabel
-              : String(chapterNumber);
-            const rawPages = Number(chapter?.pages);
-            const pages = Number.isFinite(rawPages) && rawPages > 0 ? Math.round(rawPages) : 1;
-            const chapterRouteIndexRaw = Number(chapter?.chapter_index);
-            const chapterRouteIndex =
-              Number.isFinite(chapterRouteIndexRaw) && chapterRouteIndexRaw >= 0
-                ? Math.round(chapterRouteIndexRaw)
-                : null;
-            const uploadTimestamp = Number(chapter?.date_upload);
-            const publishedAt = Number.isFinite(uploadTimestamp) && uploadTimestamp > 0
-              ? new Date(uploadTimestamp).toISOString()
-              : null;
-
-            if (Number.isInteger(chapterRouteIndex) && chapterRouteIndex >= 0) {
-              cacheSuwayomiChapterRef(candidate.externalId, chapterRef, chapterRouteIndex, pages);
-            }
-
-            return {
-              id: chapterId,
-              chapterRef,
-              routeIndex: chapterRouteIndex,
-              mangaExternalId: candidate.externalId,
-              sourceId: candidate.id,
-              sourceName: candidate.sourceName,
-              sourceLanguage: candidate.sourceLang || targetSourceLang || 'pt-br',
-              number: chapterLabel,
-              chapterNumber,
-              title: String(chapter?.name || '').trim(),
-              pages,
-              language: candidate.sourceLang || targetSourceLang || 'pt-br',
-              publishedAt
-            };
-          })
-          .filter(Boolean)
-          .sort((a, b) => a.chapterNumber - b.chapterNumber);
-
-        // Salvar no cache persistente se houver resultados
-        if (chapters.length > 0) {
-          upsertMangaChaptersCache(candidate.id, candidate.externalId, chapters);
-        }
-
-        return {
-          candidate,
-          chapters
-        };
-      } catch (error) {
-        markSourceAsDown(sourceUrl, sourceName, error?.message || 'Falha ao acessar capítulos da fonte.');
-        blockedSourceUrls.add(sourceUrl);
-        return null;
-      }
-    })
-  );
-
-  const validAttempts = suwayomiAttempts.filter((item) => item && item.chapters.length > 0);
-
-  const useMangadex = ENABLE_MANGADEX_FALLBACK || await isSourceEnabled('mangadex');
-  const mangadexFallback = useMangadex
-    ? await loadMangadexFallbackChapters(manga, {
-      languageMode: mode,
-      targetSourceLang,
-      searchAliases: allAliases
-    })
-    : null;
-
-  if (useMangadex && mangadexFallback && Array.isArray(mangadexFallback.chapters) && mangadexFallback.chapters.length > 0) {
-    markSourceAsUp('https://mangadex.org', 'MangaDex');
-    const fallbackSourceId = `md:${mangadexFallback.candidate.externalId}`;
-    const fallbackSourceLang = normalizeTesteSourceLanguage(
-      targetSourceLang
-      || (mangadexFallback.availableLanguages.includes('pt-br') ? 'pt-br' : mangadexFallback.availableLanguages[0] || 'en')
-    );
-
-    const mappedChapters = mangadexFallback.chapters.map((chapter) => ({
-      ...chapter,
-      sourceId: fallbackSourceId,
-      sourceName: mangadexFallback.candidate.sourceName || 'MangaDex',
-      sourceLanguage: chapter.language || fallbackSourceLang || targetSourceLang || 'pt-br'
-    }));
-
-    validAttempts.push({
-      candidate: {
-        id: fallbackSourceId,
-        provider: 'mangadex',
-        externalId: mangadexFallback.candidate.externalId,
-        sourceId: fallbackSourceId,
-        sourceName: mangadexFallback.candidate.sourceName || 'MangaDex',
-        sourceLang: fallbackSourceLang || targetSourceLang || '',
-        sourceUrl: mangadexFallback.candidate.sourceUrl || 'https://mangadex.org',
-        score: 480,
-        cachedChapterCount: mappedChapters.length
-      },
-      chapters: mappedChapters,
-      availableLanguages: Array.isArray(mangadexFallback.availableLanguages) ? mangadexFallback.availableLanguages : []
-    });
-
-    saveMangaAliases(mangaId, mangadexFallback.aliases || [], 'mangadex');
-  }
-
-  if (validAttempts.length === 0) {
-    const emptyPayload = {
-      mangaId,
-      mangaTitle: manga.title,
-      source: '',
-      selectedSourceId: '',
-      selectedSourceName: '',
-      selectedSourceLanguage: targetSourceLang || mode,
-      sources: [],
-      chapters: [],
-      availableLanguages: [],
-      searchInfo: {
-        checkedCandidates: selectedCandidates.length,
-        searchedAlternatives: allowExpandedSearch,
-        fallbackToAllLanguages: false,
-        noSourcesForLanguage: true
-      }
-    };
-    mangaChaptersResponseCache.set(responseCacheKey, emptyPayload, 60_000);
-    return res.json(emptyPayload);
-  }
-
-  const languagePool = validAttempts.filter((item) => {
-    const sourceLang = normalizeTesteSourceLanguage(item?.candidate?.sourceLang || '');
-    if (!targetSourceLang) return true;
-    if (!sourceLang) return true;
-    return sourceLang === targetSourceLang;
-  });
-  const fallbackToAllLanguages = Boolean(targetSourceLang && languagePool.length === 0);
-
-  const pool = (languagePool.length > 0 ? languagePool : validAttempts).sort((a, b) => {
-    const chapterDiff = b.chapters.length - a.chapters.length;
-    if (chapterDiff !== 0) return chapterDiff;
-    const providerDiff = Number(b.candidate.provider === 'mangadex') - Number(a.candidate.provider === 'mangadex');
-    if (providerDiff !== 0) return providerDiff;
-    const scoreDiff = b.candidate.score - a.candidate.score;
-    if (scoreDiff !== 0) return scoreDiff;
-    return a.candidate.id.localeCompare(b.candidate.id, 'pt-BR');
-  });
-
-  let selectedAttempt = pool[0];
-  if (requestedSourceId) {
-    const requested = pool.find((item) => item.candidate.id === requestedSourceId);
-    if (requested) {
-      selectedAttempt = requested;
-    }
-  } else {
-    const preferredMangadex = pool.find(
-      (item) => item.candidate.provider === 'mangadex'
-        && (!targetSourceLang || normalizeTesteSourceLanguage(item.candidate.sourceLang) === targetSourceLang)
-    );
-    if (preferredMangadex) {
-      selectedAttempt = preferredMangadex;
-    }
-  }
-
-  const selectedSourceId = selectedAttempt.candidate.id;
-  const selectedSourceLang = selectedAttempt.candidate.sourceLang || targetSourceLang || '';
-
-  const bestTotal = validAttempts.reduce((maxValue, item) => Math.max(maxValue, item.chapters.length), 1);
-  db.prepare(`
-    UPDATE mangas
-    SET total_chapters = ?, source_lang = ?, last_synced_at = datetime('now')
-    WHERE id = ?
-  `).run(bestTotal, selectedSourceLang || null, mangaId);
-
-  if (selectedSourceLang) {
-    db.prepare('INSERT OR IGNORE INTO manga_languages (manga_id, language) VALUES (?, ?)')
-      .run(mangaId, selectedSourceLang);
-  }
-
-  validAttempts.forEach((attempt) => {
-    const provider = attempt?.candidate?.provider || 'suwayomi';
-    const sourceName = attempt?.candidate?.sourceName || 'Fonte externa';
-    const sourceUrl = provider === 'mangadex'
-      ? (attempt?.candidate?.sourceUrl || 'https://mangadex.org')
-      : `suwayomi://source/${attempt?.candidate?.sourceId}`;
-
-    upsertMangaOrigin(
-      mangaId,
-      sourceName,
-      sourceUrl,
-      attempt?.candidate?.externalId
-    );
-
-    upsertMangaSourceCacheEntry(mangaId, {
-      sourceKey: attempt?.candidate?.id,
-      provider,
-      sourceId: attempt?.candidate?.sourceId,
-      sourceName,
-      sourceUrl,
-      externalId: attempt?.candidate?.externalId,
-      sourceLang: attempt?.candidate?.sourceLang,
-      chapterCount: attempt?.chapters?.length || 0
-    });
-  });
-
-  const sources = pool
-    .map((item) => ({
-      id: item.candidate.id,
-      name: String(item?.candidate?.sourceName || 'Fonte externa').trim() || 'Fonte externa',
-      url: item?.candidate?.provider === 'mangadex'
-        ? (item?.candidate?.sourceUrl || 'https://mangadex.org')
-        : `suwayomi://source/${item?.candidate?.sourceId}`,
-      language: normalizeTesteSourceLanguage(item?.candidate?.sourceLang || ''),
-      chaptersInLanguage: item.chapters.length,
-      totalChapters: item.chapters.length,
-      discovered: true
-    }))
-    .sort((a, b) => {
-      const chapterDiff = b.chaptersInLanguage - a.chaptersInLanguage;
-      if (chapterDiff !== 0) return chapterDiff;
-      return a.name.localeCompare(b.name, 'pt-BR');
-    });
-
-  const availableLanguages = Array.from(
-    new Set(
-      validAttempts
-        .filter((item) => item.chapters.length > 0)
-        .map((item) => normalizeTesteSourceLanguage(item?.candidate?.sourceLang || ''))
-        .filter((lang) => lang && lang !== 'unknown' && SUPPORTED_DETAIL_LANGUAGES.has(lang))
-    )
-  ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-
-  const responsePayload = {
-    mangaId,
-    mangaTitle: manga.title,
-    source: selectedAttempt.candidate.sourceName,
-    selectedSourceId,
-    selectedSourceName: selectedAttempt.candidate.sourceName,
-    selectedSourceLanguage: selectedSourceLang || mode,
-    sources,
-    chapters: selectedAttempt.chapters,
-    availableLanguages,
-    searchInfo: {
-      checkedCandidates: selectedCandidates.length,
-      searchedAlternatives: allowExpandedSearch,
-      fallbackToAllLanguages,
-      noSourcesForLanguage: false,
-      fallbackProvider: selectedAttempt.candidate.provider === 'mangadex' ? 'mangadex' : 'suwayomi'
-    }
-  };
-
-  mangaChaptersResponseCache.set(responseCacheKey, responsePayload, MANGA_CHAPTERS_RESPONSE_CACHE_TTL_MS);
-  return res.json(responsePayload);
-});
-
-app.get('/api/chapters/:chapterId/pages', attachOptionalUser, async (req, res) => {
-  const chapterId = String(req.params.chapterId || '').trim();
-  const requestedOffset = Math.max(0, Number(req.query.offset) || 0);
-  const requestedLimit = Number(req.query.limit);
-  const hasLimitParam = Number.isFinite(requestedLimit) && requestedLimit > 0;
-  const minimalPayload = String(req.query.minimal || '').trim() === '1';
-  if (!chapterId) {
-    return res.status(400).json({ error: 'chapterId inválido.' });
-  }
-
-  const suwayomiRef = decodeSuwayomiChapterId(chapterId);
-  if (suwayomiRef) {
-    try {
-      const requestedRouteIndex = Number(req.query.routeIndex);
-      const routeIndex =
-        Number.isInteger(requestedRouteIndex) && requestedRouteIndex >= 0
-          ? requestedRouteIndex
-          : null;
-
-      const payload = await chapterPagesCache.wrap(
-        `swpages:${suwayomiRef.mangaExternalId}:${suwayomiRef.chapterRef}:${routeIndex ?? '-'}`,
-        () => fetchTesteJson(
-          `/manga/${suwayomiRef.mangaExternalId}/chapter/${suwayomiRef.chapterRef}`,
-          {
-            routeIndex
-          },
-          {
-            ttlMs: CHAPTER_PAGES_CACHE_TTL_MS
-          }
-        ),
-        CHAPTER_PAGES_CACHE_TTL_MS
-      );
-      const rawPages = Array.isArray(payload?.pages) ? payload.pages : [];
-      const totalPages = rawPages.length;
-      if (totalPages === 0) {
-        return res.status(404).json({ error: 'Páginas do capítulo não disponíveis.' });
-      }
-
-      const safeOffset = Math.max(0, Math.min(totalPages - 1, requestedOffset));
-      const limit = hasLimitParam ? Math.max(1, Math.min(120, Math.round(requestedLimit))) : totalPages;
-      const offset = hasLimitParam ? safeOffset : 0;
-      const end = Math.min(totalPages, offset + limit);
-
-      const pages = rawPages.slice(offset, end).map((page, index) => {
-        const sourceUrl = normalizeSuwayomiImageUrl(page?.url || '');
-        const mapped = {
-          index: offset + index + 1,
-          url: sourceUrl ? `/api/suwayomi-image?url=${encodeURIComponent(sourceUrl)}` : ''
-        };
-        if (!minimalPayload) {
-          mapped.fileName = `page-${mapped.index}`;
-        }
-        return mapped;
-      });
-
-      return res.json({
-        chapterId,
-        totalPages,
-        offset,
-        limit: end - offset,
-        hasMore: end < totalPages,
-        pages,
-        pagesSaver: pages
-      });
-    } catch (error) {
-      const statusCode = String(error.message || '').toLowerCase().includes('não disponíveis') ? 404 : 502;
-      return res.status(statusCode).json({ error: `Falha ao carregar páginas: ${error.message}` });
-    }
-  }
-
-  const useMangadex = ENABLE_MANGADEX_FALLBACK || await isSourceEnabled('mangadex');
-  if (!useMangadex) {
-    return res.status(404).json({ error: 'Capítulo não disponível na fonte ativa.' });
-  }
-
-  try {
-    const manifest = await chapterPagesCache.wrap(
-      `chapter:${chapterId}`,
-      async () => {
-        const atHome = await fetchJson(`https://api.mangadex.org/at-home/server/${chapterId}`, {
-          cacheKey: `mangadex:chapter:${chapterId}`,
-          ttlMs: 60 * 1000
-        });
-
-        const hash = atHome?.chapter?.hash;
-        const data = Array.isArray(atHome?.chapter?.data) ? atHome.chapter.data : [];
-        const dataSaver = Array.isArray(atHome?.chapter?.dataSaver) ? atHome.chapter.dataSaver : [];
-        const baseUrl = atHome?.baseUrl;
-
-        if (!hash || !baseUrl || data.length === 0) {
-          throw new Error('Páginas do capítulo não disponíveis.');
-        }
-
-        return {
-          hash,
-          baseUrl,
-          data,
-          dataSaver
-        };
-      },
-      5 * 60 * 1000
-    );
-
-    const totalPages = manifest.data.length;
-    const safeOffset = Math.max(0, Math.min(totalPages - 1, requestedOffset));
-    const limit = hasLimitParam ? Math.max(1, Math.min(120, Math.round(requestedLimit))) : totalPages;
-    const offset = hasLimitParam ? safeOffset : 0;
-    const end = Math.min(totalPages, offset + limit);
-
-    const toPayload = (fileName, index, folder) => {
-      const page = {
-        index: offset + index + 1,
-        url: buildImageProxyUrl(`${manifest.baseUrl}/${folder}/${manifest.hash}/${fileName}`)
-      };
-      if (!minimalPayload) {
-        page.fileName = fileName;
-      }
-      return page;
-    };
-
-    const pages = manifest.data.slice(offset, end).map((fileName, index) => toPayload(fileName, index, 'data'));
-    const pagesSaver = manifest.dataSaver.slice(offset, end).map((fileName, index) => toPayload(fileName, index, 'data-saver'));
-
-    res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=600');
-
-    return res.json({
-      chapterId,
-      totalPages,
-      offset,
-      limit: end - offset,
-      hasMore: end < totalPages,
-      pages,
-      pagesSaver
-    });
-  } catch (error) {
-    if (String(error.message || '').includes('não disponíveis')) {
-      return res.status(404).json({ error: 'Páginas do capítulo não disponíveis.' });
-    }
-    return res.status(502).json({ error: `Falha ao carregar páginas: ${error.message}` });
-  }
-});
-
-app.get('/api/image-proxy', async (req, res) => {
-  try {
-    const imageUrl = normalizeExternalImageUrl(req.query.url);
-    if (!imageUrl) {
-      return res.status(400).json({ error: 'Parâmetro url inválido.' });
-    }
-
-    const parsed = new URL(imageUrl);
-    if (isLocalOrPrivateHost(parsed.hostname)) {
-      return res.status(403).json({ error: 'Host bloqueado por segurança.' });
-    }
-
-    const forwardedAccept = String(req.headers.accept || '').trim();
-    const acceptedFormats = forwardedAccept.includes('image/')
-      ? forwardedAccept
-      : 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15_000);
-    let response;
-    try {
-      response = await fetch(imageUrl, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Quadroz/1.0',
-          Accept: acceptedFormats,
-          Referer: 'https://mangadex.org/'
-        }
-      });
-    } finally {
-      clearTimeout(timeout);
-    }
-
-    if (!response.ok || !response.body) {
-      return res.status(502).json({ error: `Falha ao carregar imagem remota (${response.status}).` });
-    }
-
-    const contentType = String(response.headers.get('content-type') || '').trim();
-    if (!contentType.startsWith('image/')) {
-      return res.status(415).json({ error: 'URL remota não retornou uma imagem válida.' });
-    }
-
-    const upstreamCache = String(response.headers.get('cache-control') || '').trim();
-    const cacheHeader =
-      upstreamCache && !/private|no-store|max-age=0/i.test(upstreamCache)
-        ? upstreamCache
-        : 'public, max-age=604800, s-maxage=2592000, stale-while-revalidate=86400';
-
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', cacheHeader);
-    res.setHeader('CDN-Cache-Control', 'public, max-age=2592000, stale-while-revalidate=604800');
-    res.setHeader('Vary', 'Accept, Accept-Encoding');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-
-    const length = response.headers.get('content-length');
-    if (length) {
-      res.setHeader('Content-Length', length);
-    }
-    const etag = response.headers.get('etag');
-    if (etag) {
-      res.setHeader('ETag', etag);
-    }
-
-    Readable.fromWeb(response.body).pipe(res);
-    return undefined;
-  } catch (error) {
-    return res.status(502).json({ error: `Falha no proxy de imagem: ${error.message}` });
-  }
-});
-
-app.get('/api/suwayomi-image', async (req, res) => {
-  try {
-    const imageUrl = normalizeSuwayomiImageUrl(req.query.url);
-    if (!imageUrl) {
-      return res.status(400).json({ error: 'URL de imagem Suwayomi inválida.' });
-    }
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12_000);
-    let response;
-    try {
-      response = await fetch(imageUrl, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Quadroz/1.0',
-          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
-        }
-      });
-    } finally {
-      clearTimeout(timeout);
-    }
-
-    if (!response.ok || !response.body) {
-      return res.status(502).json({ error: `Falha ao carregar imagem do Suwayomi (${response.status}).` });
-    }
-
-    const contentType = String(response.headers.get('content-type') || '').trim();
-    if (!contentType.startsWith('image/')) {
-      return res.status(415).json({ error: 'Recurso retornado não é uma imagem válida.' });
-    }
-
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=900, s-maxage=3600, stale-while-revalidate=7200');
-    res.setHeader('Vary', 'Accept, Accept-Encoding');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    const etag = response.headers.get('etag');
-    if (etag) {
-      res.setHeader('ETag', etag);
-    }
-    const length = response.headers.get('content-length');
-    if (length) {
-      res.setHeader('Content-Length', length);
-    }
-    Readable.fromWeb(response.body).pipe(res);
-    return undefined;
-  } catch (error) {
-    return res.status(502).json({ error: `Falha no proxy de imagem Suwayomi: ${error.message}` });
-  }
-});
-
-app.get('/api/bookmarks/:mangaId', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.mangaId);
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  const bookmark = db
-    .prepare(`
-      SELECT manga_id, chapter_id, page_index, updated_at
-      FROM page_bookmarks
-      WHERE user_id = ? AND manga_id = ?
-    `)
-    .get(req.user.userId, mangaId);
-
-  return res.json({
-    bookmark: bookmark
-      ? {
-          mangaId: bookmark.manga_id,
-          chapterId: bookmark.chapter_id,
-          pageIndex: bookmark.page_index,
-          updatedAt: bookmark.updated_at
-        }
-      : null
-  });
-});
-
-app.put('/api/bookmarks/:mangaId', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.mangaId);
-  const chapterId = String(req.body?.chapterId || '').trim();
-  const pageIndex = Number(req.body?.pageIndex);
-
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  if (!chapterId) {
-    return res.status(400).json({ error: 'chapterId é obrigatório.' });
-  }
-
-  if (!Number.isInteger(pageIndex) || pageIndex < 1) {
-    return res.status(400).json({ error: 'pageIndex deve ser inteiro >= 1.' });
-  }
-
-  const manga = db.prepare('SELECT id FROM mangas WHERE id = ?').get(mangaId);
-  if (!manga) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  db.prepare(`
-    INSERT INTO page_bookmarks (user_id, manga_id, chapter_id, page_index, updated_at)
-    VALUES (?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(user_id, manga_id) DO UPDATE SET
-      chapter_id = excluded.chapter_id,
-      page_index = excluded.page_index,
-      updated_at = excluded.updated_at
-  `).run(req.user.userId, mangaId, chapterId, pageIndex);
-
-  return res.json({
-    bookmark: {
-      mangaId,
-      chapterId,
-      pageIndex
-    }
-  });
-});
-
-app.delete('/api/bookmarks/:mangaId', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.mangaId);
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  const result = db
-    .prepare('DELETE FROM page_bookmarks WHERE user_id = ? AND manga_id = ?')
-    .run(req.user.userId, mangaId);
-
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Nenhuma página marcada para esse mangá.' });
-  }
-
-  return res.json({ message: 'Marcador removido.' });
-});
-
-app.get('/api/history', requireAuth, (req, res) => {
-  const userNsfwProtection = getUserNsfwProtection(req.user.userId) === 1;
-  const history = db
-    .prepare(`
-      WITH ranked_history AS (
-        SELECT
-          rh.id,
-          rh.manga_id,
-          rh.chapter_id,
-          rh.chapter_number,
-          rh.page_index,
-          rh.source_id,
-          rh.source_name,
-          rh.source_language,
-          rh.updated_at,
-          m.title,
-          m.cover_url,
-          m.author,
-          m.publication_status,
-          m.source_lang,
-          m.is_nsfw,
-          ROW_NUMBER() OVER (
-            PARTITION BY rh.user_id, rh.manga_id
-            ORDER BY rh.updated_at DESC, rh.id DESC
-          ) AS row_rank
-        FROM reading_history rh
-        JOIN mangas m ON m.id = rh.manga_id
-        WHERE rh.user_id = ?
-          AND NOT EXISTS (SELECT 1 FROM banned_mangas bm WHERE bm.manga_id = m.id)
-          ${userNsfwProtection ? 'AND m.is_nsfw = 0' : ''}
-      )
-      SELECT
-        id,
-        manga_id,
-        chapter_id,
-        chapter_number,
-        page_index,
-        source_id,
-        source_name,
-        source_language,
-        updated_at,
-        title,
-        cover_url,
-        author,
-        publication_status,
-        source_lang
-      FROM ranked_history
-      WHERE row_rank = 1
-      ORDER BY updated_at DESC, id DESC
-      LIMIT 250
-    `)
-    .all(req.user.userId)
-    .map((row) => ({
-      id: row.id,
-      mangaId: row.manga_id,
-      chapterId: row.chapter_id,
-      chapterNumber: row.chapter_number,
-      pageIndex: row.page_index,
-      updatedAt: row.updated_at,
-      sourceId: row.source_id || '',
-      sourceName: row.source_name || '',
-      sourceLanguage: row.source_language || row.source_lang || '',
-      title: row.title,
-      author: row.author,
-      publicationStatus: row.publication_status || 'unknown',
-      sourceLang: row.source_language || row.source_lang || '',
-      coverUrl: buildImageProxyUrl(row.cover_url) || row.cover_url
-    }));
-
-  return res.json({ history });
-});
-
-app.put('/api/history', requireAuth, (req, res) => {
-  const mangaId = Number(req.body?.mangaId);
-  const chapterId = String(req.body?.chapterId || '').trim();
-  const chapterNumber = Number(req.body?.chapterNumber);
-  const pageIndex = Number(req.body?.pageIndex);
-  const sourceMeta = normalizeSourceMetadata({
-    sourceId: req.body?.sourceId,
-    sourceName: req.body?.sourceName,
-    sourceLanguage: req.body?.sourceLanguage || req.body?.sourceLang
-  });
-
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'mangaId inválido.' });
-  }
-
-  if (!chapterId) {
-    return res.status(400).json({ error: 'chapterId é obrigatório.' });
-  }
-
-  if (!Number.isFinite(chapterNumber) || chapterNumber < 0) {
-    return res.status(400).json({ error: 'chapterNumber inválido.' });
-  }
-
-  if (!Number.isInteger(pageIndex) || pageIndex < 1) {
-    return res.status(400).json({ error: 'pageIndex deve ser inteiro >= 1.' });
-  }
-
-  const manga = db.prepare('SELECT id FROM mangas WHERE id = ?').get(mangaId);
-  if (!manga) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  saveReadingHistory(req.user.userId, mangaId, chapterId, chapterNumber, pageIndex, sourceMeta);
-
-  return res.json({
-    history: {
-      mangaId,
-      chapterId,
-      chapterNumber,
-      pageIndex,
-      sourceId: sourceMeta.sourceId,
-      sourceName: sourceMeta.sourceName,
-      sourceLanguage: sourceMeta.sourceLanguage
-    }
-  });
-});
-
-app.delete('/api/history/:historyId', requireAuth, (req, res) => {
-  const historyId = Number(req.params.historyId);
-  if (!Number.isInteger(historyId)) {
-    return res.status(400).json({ error: 'ID do histórico inválido.' });
-  }
-
-  const result = db
-    .prepare('DELETE FROM reading_history WHERE id = ? AND user_id = ?')
-    .run(historyId, req.user.userId);
-
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Item de histórico não encontrado.' });
-  }
-
-  return res.json({ message: 'Item removido do histórico.' });
-});
-
-app.delete('/api/history', requireAuth, (req, res) => {
-  db.prepare('DELETE FROM reading_history WHERE user_id = ?').run(req.user.userId);
-  return res.json({ message: 'Histórico limpo com sucesso.' });
-});
-
-app.get('/api/chapters/:chapterId/comments', requireAuth, (req, res) => {
-  const chapterId = String(req.params.chapterId || '').trim();
-  const language = String(req.query.language || '').trim().toLowerCase();
-
-  if (!chapterId) {
-    return res.status(400).json({ error: 'chapterId inválido.' });
-  }
-
-  const whereParts = ['cc.chapter_id = ?'];
-  const params = [chapterId];
-  const normalizedLanguage = normalizeLanguageCode(language, '');
-  if (normalizedLanguage && normalizedLanguage !== 'all') {
-    whereParts.push('cc.language = ?');
-    params.push(normalizedLanguage);
-  }
-
-  const comments = db
-    .prepare(`
-      SELECT
-        cc.id,
-        cc.user_id,
-        cc.manga_id,
-        cc.chapter_id,
-        cc.language,
-        cc.body,
-        cc.created_at,
-        cc.updated_at,
-        u.username
-      FROM chapter_comments cc
-      JOIN users u ON u.id = cc.user_id
-      WHERE ${whereParts.join(' AND ')}
-      ORDER BY cc.created_at DESC
-      LIMIT 150
-    `)
-    .all(...params)
-    .map(serializeChapterCommentRow);
-
-  return res.json({ comments });
-});
-
-app.post('/api/chapters/:chapterId/comments', requireAuth, (req, res) => {
-  const chapterId = String(req.params.chapterId || '').trim();
-  const mangaId = Number(req.body?.mangaId);
-  const body = normalizeCommentBody(req.body?.body);
-  const defaultLanguage = getUserPreferredLanguage(req.user.userId);
-  const language = normalizeLanguageCode(req.body?.language, defaultLanguage);
-
-  if (!chapterId) {
-    return res.status(400).json({ error: 'chapterId inválido.' });
-  }
-
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'mangaId inválido.' });
-  }
-
-  if (!body) {
-    return res.status(400).json({ error: 'Comentário vazio.' });
-  }
-
-  const manga = db.prepare('SELECT id FROM mangas WHERE id = ?').get(mangaId);
-  if (!manga) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  const result = db
-    .prepare(`
-      INSERT INTO chapter_comments (user_id, manga_id, chapter_id, language, body, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-    `)
-    .run(req.user.userId, mangaId, chapterId, language, body);
-
-  const inserted = db
-    .prepare(`
-      SELECT
-        cc.id,
-        cc.user_id,
-        cc.manga_id,
-        cc.chapter_id,
-        cc.language,
-        cc.body,
-        cc.created_at,
-        cc.updated_at,
-        u.username
-      FROM chapter_comments cc
-      JOIN users u ON u.id = cc.user_id
-      WHERE cc.id = ?
-    `)
-    .get(Number(result.lastInsertRowid));
-
-  return res.status(201).json({
-    comment: serializeChapterCommentRow(inserted)
-  });
-});
-
-// Compatibilidade legada (comentários por página redirecionados para capítulo).
-app.get('/api/chapters/:chapterId/pages/:page/comments', requireAuth, (req, res) => {
-  const chapterId = String(req.params.chapterId || '').trim();
-  const language = String(req.query.language || '').trim().toLowerCase();
-
-  if (!chapterId) {
-    return res.status(400).json({ error: 'chapterId inválido.' });
-  }
-
-  const whereParts = ['cc.chapter_id = ?'];
-  const params = [chapterId];
-  const normalizedLanguage = normalizeLanguageCode(language, '');
-  if (normalizedLanguage && normalizedLanguage !== 'all') {
-    whereParts.push('cc.language = ?');
-    params.push(normalizedLanguage);
-  }
-
-  const comments = db
-    .prepare(`
-      SELECT
-        cc.id,
-        cc.user_id,
-        cc.manga_id,
-        cc.chapter_id,
-        cc.language,
-        cc.body,
-        cc.created_at,
-        cc.updated_at,
-        u.username
-      FROM chapter_comments cc
-      JOIN users u ON u.id = cc.user_id
-      WHERE ${whereParts.join(' AND ')}
-      ORDER BY cc.created_at DESC
-      LIMIT 150
-    `)
-    .all(...params)
-    .map(serializeChapterCommentRow);
-
-  return res.json({ comments });
-});
-
-app.post('/api/chapters/:chapterId/pages/:page/comments', requireAuth, (req, res) => {
-  const chapterId = String(req.params.chapterId || '').trim();
-  const mangaId = Number(req.body?.mangaId);
-  const body = normalizeCommentBody(req.body?.body);
-  const defaultLanguage = getUserPreferredLanguage(req.user.userId);
-  const language = normalizeLanguageCode(req.body?.language, defaultLanguage);
-
-  if (!chapterId) {
-    return res.status(400).json({ error: 'chapterId inválido.' });
-  }
-
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'mangaId inválido.' });
-  }
-
-  if (!body) {
-    return res.status(400).json({ error: 'Comentário vazio.' });
-  }
-
-  const manga = db.prepare('SELECT id FROM mangas WHERE id = ?').get(mangaId);
-  if (!manga) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  const result = db
-    .prepare(`
-      INSERT INTO chapter_comments (user_id, manga_id, chapter_id, language, body, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-    `)
-    .run(req.user.userId, mangaId, chapterId, language, body);
-
-  const inserted = db
-    .prepare(`
-      SELECT
-        cc.id,
-        cc.user_id,
-        cc.manga_id,
-        cc.chapter_id,
-        cc.language,
-        cc.body,
-        cc.created_at,
-        cc.updated_at,
-        u.username
-      FROM chapter_comments cc
-      JOIN users u ON u.id = cc.user_id
-      WHERE cc.id = ?
-    `)
-    .get(Number(result.lastInsertRowid));
-
-  return res.status(201).json({
-    comment: serializeChapterCommentRow(inserted)
-  });
-});
-
-app.get('/api/comments/history', requireAuth, (req, res) => {
-  const comments = db
-    .prepare(`
-      SELECT
-        cc.id,
-        cc.manga_id,
-        cc.chapter_id,
-        cc.language,
-        cc.body,
-        cc.created_at,
-        cc.updated_at,
-        m.title AS manga_title
-      FROM chapter_comments cc
-      JOIN mangas m ON m.id = cc.manga_id
-      WHERE cc.user_id = ?
-      ORDER BY cc.created_at DESC
-      LIMIT 300
-    `)
-    .all(req.user.userId)
-    .map((row) => ({
-      id: row.id,
-      mangaId: row.manga_id,
-      mangaTitle: row.manga_title,
-      chapterId: row.chapter_id,
-      language: row.language,
-      body: row.body,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at
-    }));
-
-  return res.json({ comments });
-});
-
-app.delete('/api/comments/:id', requireAuth, (req, res) => {
-  const commentId = Number(req.params.id);
-  if (!Number.isInteger(commentId)) {
-    return res.status(400).json({ error: 'ID de comentário inválido.' });
-  }
-
-  const comment = db
-    .prepare('SELECT id, user_id FROM chapter_comments WHERE id = ?')
-    .get(commentId);
-  if (!comment) {
-    return res.status(404).json({ error: 'Comentário não encontrado.' });
-  }
-
-  const canDelete = comment.user_id === req.user.userId || isUserAdmin(req.user.userId);
-  if (!canDelete) {
-    return res.status(403).json({ error: 'Você não pode remover este comentário.' });
-  }
-
-  db.prepare('DELETE FROM chapter_comments WHERE id = ?').run(commentId);
-  return res.json({ message: 'Comentário removido com sucesso.' });
-});
-
-app.post('/api/comments/:id/report', requireAuth, (req, res) => {
-  const commentId = Number(req.params.id);
-  const reason = normalizeReportReason(req.body?.reason);
-  const details = normalizeLongText(req.body?.details, 2000);
-
-  if (!Number.isInteger(commentId)) {
-    return res.status(400).json({ error: 'ID de comentário inválido.' });
-  }
-
-  if (!reason) {
-    return res.status(400).json({ error: 'Motivo de denúncia inválido.' });
-  }
-
-  const comment = db.prepare('SELECT id FROM chapter_comments WHERE id = ?').get(commentId);
-  if (!comment) {
-    return res.status(404).json({ error: 'Comentário não encontrado.' });
-  }
-
-  const result = db
-    .prepare(`
-      INSERT INTO content_reports (
-        reporter_user_id,
-        target_type,
-        target_id,
-        reason,
-        details,
-        status,
-        admin_notes,
-        created_at,
-        updated_at
-      )
-      VALUES (?, 'comment', ?, ?, ?, 'open', '', datetime('now'), datetime('now'))
-    `)
-    .run(req.user.userId, String(commentId), reason, details);
-
-  return res.status(201).json({
-    report: {
-      id: Number(result.lastInsertRowid),
-      targetType: 'comment',
-      targetId: String(commentId),
-      reason
-    }
-  });
-});
-
-app.post('/api/reports', requireAuth, (req, res) => {
-  const targetType = normalizeReportTargetType(req.body?.targetType);
-  const targetId = String(req.body?.targetId || '').trim();
-  const reason = normalizeReportReason(req.body?.reason);
-  const details = normalizeLongText(req.body?.details, 2000);
-
-  if (!targetType) {
-    return res.status(400).json({ error: 'targetType inválido.' });
-  }
-
-  if (!reason) {
-    return res.status(400).json({ error: 'Motivo de denúncia inválido.' });
-  }
-
-  if (targetType === 'manga') {
-    const mangaId = Number(targetId);
-    if (!Number.isInteger(mangaId) || !db.prepare('SELECT id FROM mangas WHERE id = ?').get(mangaId)) {
-      return res.status(404).json({ error: 'Mangá/HQ não encontrado para denúncia.' });
-    }
-  }
-
-  if (targetType === 'comment') {
-    const commentId = Number(targetId);
-    if (!Number.isInteger(commentId) || !db.prepare('SELECT id FROM chapter_comments WHERE id = ?').get(commentId)) {
-      return res.status(404).json({ error: 'Comentário não encontrado para denúncia.' });
-    }
-  }
-
-  const result = db
-    .prepare(`
-      INSERT INTO content_reports (
-        reporter_user_id,
-        target_type,
-        target_id,
-        reason,
-        details,
-        status,
-        admin_notes,
-        created_at,
-        updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, 'open', '', datetime('now'), datetime('now'))
-    `)
-    .run(req.user.userId, targetType, targetId || null, reason, details);
-
-  return res.status(201).json({
-    report: {
-      id: Number(result.lastInsertRowid),
-      targetType,
-      targetId: targetId || null,
-      reason
-    }
-  });
-});
-
-app.post('/api/feedback', requireAuth, (req, res) => {
-  const category = normalizeFeedbackCategory(req.body?.category);
-  const message = normalizeLongText(req.body?.message, 2400);
-
-  if (!message) {
-    return res.status(400).json({ error: 'Escreva uma mensagem de feedback.' });
-  }
-
-  const result = db
-    .prepare(`
-      INSERT INTO feedback_messages (
-        user_id,
-        category,
-        message,
-        status,
-        admin_notes,
-        created_at,
-        updated_at
-      )
-      VALUES (?, ?, ?, 'new', '', datetime('now'), datetime('now'))
-    `)
-    .run(req.user.userId, category, message);
-
-  return res.status(201).json({
-    feedback: {
-      id: Number(result.lastInsertRowid),
-      category,
-      message
-    }
-  });
-});
-
-app.get('/api/feedback/my', requireAuth, (req, res) => {
-  const feedback = db
-    .prepare(`
-      SELECT
-        id,
-        user_id,
-        category,
-        message,
-        status,
-        admin_notes,
-        created_at,
-        updated_at
-      FROM feedback_messages
-      WHERE user_id = ?
-      ORDER BY created_at DESC
-      LIMIT 200
-    `)
-    .all(req.user.userId)
-    .map((row) => ({
-      id: row.id,
-      userId: row.user_id,
-      category: row.category,
-      message: row.message,
-      status: row.status,
-      adminNotes: row.admin_notes,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at
-    }));
-
-  return res.json({ feedback });
-});
-
-app.post('/api/comments/translate', requireAuth, async (req, res) => {
-  const text = normalizeCommentBody(req.body?.text);
-  const targetLanguage = normalizeLanguageForTranslation(req.body?.targetLanguage, 'pt');
-  const sourceLanguage = normalizeLanguageForTranslation(req.body?.sourceLanguage, 'auto');
-
-  if (!text) {
-    return res.status(400).json({ error: 'Texto é obrigatório.' });
-  }
-
-  if (!targetLanguage) {
-    return res.status(400).json({ error: 'Idioma de destino inválido.' });
-  }
-
-  if (sourceLanguage !== 'auto' && sourceLanguage === targetLanguage) {
-    return res.json({
-      translatedText: text,
-      sourceLanguage,
-      targetLanguage,
-      provider: 'identity'
-    });
-  }
-
-  const translateWithMyMemory = async () => {
-    const params = new URLSearchParams();
-    params.set('q', text);
-    params.set('langpair', `${sourceLanguage}|${targetLanguage}`);
-
-    const response = await fetch(`https://api.mymemory.translated.net/get?${params.toString()}`, {
-      headers: {
-        'User-Agent': 'Quadroz/1.0'
-      }
-    });
-
-    if (!response.ok) {
-      throw new Error(`serviço indisponível (${response.status})`);
-    }
-
-    const payload = await response.json();
-    const translatedText = String(payload?.responseData?.translatedText || '').trim();
-
-    if (!translatedText) {
-      throw new Error('resposta vazia do tradutor');
-    }
-
-    return translatedText;
-  };
-
-  const translateWithGoogleFallback = async () => {
-    const params = new URLSearchParams();
-    params.set('client', 'gtx');
-    params.set('sl', sourceLanguage || 'auto');
-    params.set('tl', targetLanguage);
-    params.set('dt', 't');
-    params.set('q', text);
-
-    const response = await fetch(`https://translate.googleapis.com/translate_a/single?${params.toString()}`, {
-      headers: {
-        'User-Agent': 'Quadroz/1.0'
-      }
-    });
-
-    if (!response.ok) {
-      throw new Error(`fallback indisponível (${response.status})`);
-    }
-
-    const payload = await response.json();
-    const chunks = Array.isArray(payload?.[0]) ? payload[0] : [];
-    const translatedText = chunks
-      .map((entry) => (Array.isArray(entry) ? String(entry[0] || '').trim() : ''))
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (!translatedText) {
-      throw new Error('fallback retornou vazio');
-    }
-
-    return translatedText;
-  };
-
-  const providers = [
-    { name: 'mymemory', run: translateWithMyMemory },
-    { name: 'google', run: translateWithGoogleFallback }
-  ];
-
-  let lastError = null;
-  for (const provider of providers) {
-    try {
-      const translatedText = await provider.run();
-      return res.json({
-        translatedText,
-        sourceLanguage,
-        targetLanguage,
-        provider: provider.name
-      });
-    } catch (error) {
-      lastError = error;
-    }
-  }
-
-  return res.status(502).json({ error: `Falha na tradução: ${lastError?.message || 'serviço indisponível'}` });
-});
-
-app.post('/api/mangas/:id/categories', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.id);
-  const { categoryName, categoryId } = req.body || {};
-  const sourceMeta = normalizeSourceMetadata({
-    sourceId: req.body?.sourceId,
-    sourceName: req.body?.sourceName,
-    sourceLanguage: req.body?.sourceLanguage || req.body?.sourceLang
-  });
-
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID de mangá inválido.' });
-  }
-
-  const manga = db.prepare('SELECT id FROM mangas WHERE id = ?').get(mangaId);
-  if (!manga) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  let category = null;
-
-  if (categoryId) {
-    category = db
-      .prepare('SELECT id, name FROM user_categories WHERE id = ? AND user_id = ?')
-      .get(Number(categoryId), req.user.userId);
-  } else if (categoryName) {
-    const normalizedName = String(categoryName).trim();
-    if (!normalizedName) {
-      return res.status(400).json({ error: 'Nome da categoria inválido.' });
-    }
-    db.prepare('INSERT OR IGNORE INTO user_categories (user_id, name) VALUES (?, ?)').run(req.user.userId, normalizedName);
-    category = db
-      .prepare('SELECT id, name FROM user_categories WHERE user_id = ? AND name = ?')
-      .get(req.user.userId, normalizedName);
-  }
-
-  if (!category) {
-    return res.status(400).json({ error: 'Informe categoryId ou categoryName.' });
-  }
-
-  db.prepare('INSERT OR IGNORE INTO user_manga_categories (user_id, manga_id, category_id) VALUES (?, ?, ?)')
-    .run(req.user.userId, mangaId, category.id);
-
-  addMangaToLibrary(req.user.userId, mangaId, sourceMeta);
-
-  return res.status(201).json({
-    message: 'Categoria de biblioteca vinculada com sucesso e mangá adicionado à biblioteca.',
-    category
-  });
-});
-
-app.delete('/api/mangas/:id/categories/:categoryId', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.id);
-  const categoryId = Number(req.params.categoryId);
-
-  if (!Number.isInteger(mangaId) || !Number.isInteger(categoryId)) {
-    return res.status(400).json({ error: 'Parâmetros inválidos.' });
-  }
-
-  const result = db
-    .prepare('DELETE FROM user_manga_categories WHERE user_id = ? AND manga_id = ? AND category_id = ?')
-    .run(req.user.userId, mangaId, categoryId);
-
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Categoria não vinculada a esse mangá.' });
-  }
-
-  return res.json({ message: 'Categoria removida do mangá.' });
-});
-
-app.post('/api/library/:mangaId', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.mangaId);
-  const sourceMeta = normalizeSourceMetadata({
-    sourceId: req.body?.sourceId,
-    sourceName: req.body?.sourceName,
-    sourceLanguage: req.body?.sourceLanguage || req.body?.sourceLang
-  });
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  const manga = db.prepare('SELECT id FROM mangas WHERE id = ?').get(mangaId);
-  if (!manga) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  addMangaToLibrary(req.user.userId, mangaId, sourceMeta);
-
-  return res.status(201).json({ message: 'Mangá adicionado à biblioteca.' });
-});
-
-app.get('/api/library', requireAuth, (req, res) => {
-  const search = String(req.query.search || '').trim();
-  const genre = getGenreFilterValue(req.query);
-  const status = String(req.query.status || '').trim();
-  const language = String(req.query.language || '').trim();
-
-  const whereParts = ['le.user_id = ?'];
-  const params = [];
-
-  if (search) {
-    whereParts.push('m.title LIKE ?');
-    params.push(`%${search}%`);
-  }
-
-  appendCategoryFilter(whereParts, params, genre, 'm');
-  appendStatusFilter(whereParts, params, status, 'm');
-  appendLanguageFilter(whereParts, params, language, 'm');
-
-  // Excluir mangás banidos
-  whereParts.push('NOT EXISTS (SELECT 1 FROM banned_mangas bm WHERE bm.manga_id = m.id)');
-
-  // Buscar apenas library entries (lendo)
-  const libraryQuery = db
-    .prepare(`
-      SELECT
-        le.id,
-        le.status,
-        le.current_chapter,
-        le.last_page,
-        le.source_id,
-        le.source_name,
-        le.source_language,
-        le.updated_at,
-        m.id AS manga_id,
-        m.title,
-        m.description,
-        m.author,
-        m.cover_url,
-        m.total_chapters,
-        m.publication_status,
-        m.source_lang,
-        m.chapters_consistent,
-        COALESCE(fc.favorite_count, 0) AS favorite_count,
-        COALESCE(fav.id, 0) > 0 AS is_favorited,
-        0 AS favorited_at,
-        GROUP_CONCAT(DISTINCT g.name) AS genres,
-        (
-          SELECT GROUP_CONCAT(DISTINCT uc.name)
-          FROM user_manga_categories umc
-          JOIN user_categories uc ON uc.id = umc.category_id
-          WHERE umc.user_id = ? AND umc.manga_id = m.id
-        ) AS user_categories
-      FROM library_entries le
-      JOIN mangas m ON m.id = le.manga_id
-      LEFT JOIN (
-        SELECT manga_id, COUNT(*) AS favorite_count
-        FROM favorites
-        GROUP BY manga_id
-      ) fc ON fc.manga_id = m.id
-      LEFT JOIN favorites fav ON fav.user_id = ? AND fav.manga_id = m.id
-      LEFT JOIN manga_categories mg ON mg.manga_id = m.id
-      LEFT JOIN categories g ON g.id = mg.category_id
-      WHERE ${whereParts.join(' AND ')}
-      GROUP BY le.id
-    `);
-
-  const favParts = ['fav.user_id = ?'];
-  const favParams = [req.user.userId];
-  if (search) {
-    favParts.push('m.title LIKE ?');
-    favParams.push(`%${search}%`);
-  }
-  appendCategoryFilter(favParts, favParams, genre, 'm');
-  appendStatusFilter(favParts, favParams, status, 'm');
-  appendLanguageFilter(favParts, favParams, language, 'm');
-  favParts.push('NOT EXISTS (SELECT 1 FROM banned_mangas bm WHERE bm.manga_id = m.id)');
-
-  const favoritesQuery = db
-    .prepare(`
-      SELECT
-        1 AS is_favorite_entry,
-        0 AS id,
-        '' AS status,
-        0 AS current_chapter,
-        0 AS last_page,
-        '' AS source_id,
-        '' AS source_name,
-        '' AS source_language,
-        fav.created_at AS updated_at,
-        m.id AS manga_id,
-        m.title,
-        m.description,
-        m.author,
-        m.cover_url,
-        m.total_chapters,
-        m.publication_status,
-        m.source_lang,
-        m.chapters_consistent,
-        COALESCE(fc.favorite_count, 0) AS favorite_count,
-        1 AS is_favorited,
-        fav.created_at AS favorited_at,
-        GROUP_CONCAT(DISTINCT g.name) AS genres,
-        (
-          SELECT GROUP_CONCAT(DISTINCT uc.name)
-          FROM user_manga_categories umc
-          JOIN user_categories uc ON uc.id = umc.category_id
-          WHERE umc.user_id = ? AND umc.manga_id = m.id
-        ) AS user_categories
-      FROM favorites fav
-      JOIN mangas m ON m.id = fav.manga_id
-      LEFT JOIN (
-        SELECT manga_id, COUNT(*) AS favorite_count
-        FROM favorites
-        GROUP BY manga_id
-      ) fc ON fc.manga_id = m.id
-      LEFT JOIN manga_categories mg ON mg.manga_id = m.id
-      LEFT JOIN categories g ON g.id = mg.category_id
-      WHERE ${favParts.join(' AND ')}
-      GROUP BY fav.id
-    `);
-
-  const queryParams = [req.user.userId, req.user.userId, req.user.userId, ...params];
-  const libraryRows = libraryQuery.all(...queryParams);
-
-  const favParamsFull = [req.user.userId, req.user.userId, req.user.userId, ...favParams];
-  const favoritesRows = favoritesQuery.all(...favParamsFull);
-
-  console.log(`[API /library] User ${req.user.userId} (${req.user.username}) - Library rows: ${libraryRows.length}, Favorites rows: ${favoritesRows.length}`);
-
-  const mergedMap = new Map();
-
-  libraryRows.forEach((row) => {
-    mergedMap.set(row.manga_id, {
-      id: row.id,
-      mangaId: row.manga_id,
-      title: row.title,
-      description: row.description,
-      author: row.author,
-      coverUrl: buildImageProxyUrl(row.cover_url) || row.cover_url,
-      totalChapters: row.total_chapters,
-      publicationStatus: row.publication_status || 'unknown',
-      sourceLang: row.source_language || row.source_lang || '',
-      sourceId: row.source_id || '',
-      sourceName: row.source_name || '',
-      sourceLanguage: row.source_language || row.source_lang || '',
-      chaptersConsistent: row.chapters_consistent === 1,
-      favoriteCount: row.favorite_count || 0,
-      isFavorited: Boolean(row.is_favorited),
-      genres: parseCategoriesString(row.genres),
-      categories: parseCategoriesString(row.user_categories),
-      status: row.status,
-      progress: {
-        currentChapter: row.current_chapter,
-        lastPage: row.last_page,
-        sourceId: row.source_id || '',
-        sourceName: row.source_name || '',
-        sourceLanguage: row.source_language || row.source_lang || '',
-        updatedAt: row.updated_at
-      }
-    });
-  });
-
-  favoritesRows.forEach((row) => {
-    if (mergedMap.has(row.manga_id)) {
-      // Se já está no mapa, apenas garante que isFavorited seja true
-      mergedMap.get(row.manga_id).isFavorited = true;
-    } else {
-      mergedMap.set(row.manga_id, {
-        id: row.id,
-        mangaId: row.manga_id,
-        title: row.title,
-        description: row.description,
-        author: row.author,
-        coverUrl: buildImageProxyUrl(row.cover_url) || row.cover_url,
-        totalChapters: row.total_chapters,
-        publicationStatus: row.publication_status || 'unknown',
-        sourceLang: row.source_language || row.source_lang || '',
-        sourceId: row.source_id || '',
-        sourceName: row.source_name || '',
-        sourceLanguage: row.source_language || row.source_lang || '',
-        chaptersConsistent: row.chapters_consistent === 1,
-        favoriteCount: row.favorite_count || 0,
-        isFavorited: true,
-        genres: parseCategoriesString(row.genres),
-        categories: parseCategoriesString(row.user_categories),
-        status: 'favorite',
-        progress: {
-          currentChapter: 1,
-          lastPage: 1,
-          sourceId: '',
-          sourceName: '',
-          sourceLanguage: '',
-          updatedAt: row.updated_at
-        }
-      });
-    }
-  });
-
-  const library = Array.from(mergedMap.values());
-  console.log(`[API /library] Final library count for user ${req.user.userId}: ${library.length}`);
-  return res.json({ library });
-});
-
-app.delete('/api/library/:mangaId', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.mangaId);
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  const result = db.prepare('DELETE FROM library_entries WHERE user_id = ? AND manga_id = ?').run(req.user.userId, mangaId);
-
-  if (result.changes === 0) {
-    return res.status(404).json({ error: 'Mangá não está na sua biblioteca.' });
-  }
-
-  return res.json({ message: 'Mangá removido da biblioteca.' });
-});
-
-app.patch('/api/library/:mangaId/progress', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.mangaId);
-  const currentChapter = Number(req.body?.currentChapter);
-  const lastPage = Number(req.body?.lastPage);
-  const sourceMeta = normalizeSourceMetadata({
-    sourceId: req.body?.sourceId,
-    sourceName: req.body?.sourceName,
-    sourceLanguage: req.body?.sourceLanguage || req.body?.sourceLang
-  });
-
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  if (!Number.isInteger(currentChapter) || currentChapter < 1 || !Number.isInteger(lastPage) || lastPage < 1) {
-    return res.status(400).json({ error: 'currentChapter e lastPage devem ser inteiros >= 1.' });
-  }
-
-  const entry = db
-    .prepare('SELECT id FROM library_entries WHERE user_id = ? AND manga_id = ?')
-    .get(req.user.userId, mangaId);
-
-  if (!entry) {
-    return res.status(404).json({ error: 'Mangá não está na sua biblioteca.' });
-  }
-
-  db.prepare(`
-    UPDATE library_entries
-    SET
-      current_chapter = ?,
-      last_page = ?,
-      source_id = CASE WHEN ? <> '' THEN ? ELSE source_id END,
-      source_name = CASE WHEN ? <> '' THEN ? ELSE source_name END,
-      source_language = CASE WHEN ? <> '' THEN ? ELSE source_language END,
-      updated_at = datetime('now')
-    WHERE user_id = ? AND manga_id = ?
-  `).run(
-    currentChapter,
-    lastPage,
-    sourceMeta.sourceId,
-    sourceMeta.sourceId,
-    sourceMeta.sourceName,
-    sourceMeta.sourceName,
-    sourceMeta.sourceLanguage,
-    sourceMeta.sourceLanguage,
-    req.user.userId,
-    mangaId
-  );
-
-  return res.json({ message: 'Progresso atualizado.' });
-});
-
-app.post('/api/favorites/:mangaId', requireAuth, (req, res) => {
-  const mangaId = Number(req.params.mangaId);
-  if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'ID inválido.' });
-  }
-
-  const manga = db.prepare('SELECT id FROM mangas WHERE id = ?').get(mangaId);
-  if (!manga) {
-    return res.status(404).json({ error: 'Mangá/HQ não encontrado.' });
-  }
-
-  const existing = db.prepare('SELECT id FROM favorites WHERE user_id = ? AND manga_id = ?').get(req.user.userId, mangaId);
-
-  let isFavorited = false;
-
-  if (existing) {
-    db.prepare('DELETE FROM favorites WHERE user_id = ? AND manga_id = ?').run(req.user.userId, mangaId);
-    isFavorited = false;
-  } else {
-    db.prepare('INSERT INTO favorites (user_id, manga_id) VALUES (?, ?)').run(req.user.userId, mangaId);
-    isFavorited = true;
-  }
-
-  const favoriteCount = db.prepare('SELECT COUNT(*) as count FROM favorites WHERE manga_id = ?').get(mangaId).count;
-  return res.json({ isFavorited, favoriteCount });
-});
-
-app.get('/api/ranking', attachOptionalUser, (req, res) => {
-  const userId = req.user?.userId || -1;
-  const userNsfwProtection = getUserNsfwProtection(userId) === 1;
-  const genre = getGenreFilterValue(req.query);
-  const status = String(req.query.status || '').trim();
-  const language = String(req.query.language || '').trim();
-
-  const whereParts = [
-    '1=1',
-    "m.cover_url IS NOT NULL AND TRIM(m.cover_url) <> ''",
-    'EXISTS (SELECT 1 FROM manga_categories mg2 WHERE mg2.manga_id = m.id)'
-  ];
-  if (userNsfwProtection) {
-    whereParts.push('m.is_nsfw = 0');
-  }
-  const params = [userId, userId];
-
-  appendCategoryFilter(whereParts, params, genre, 'm');
-  appendStatusFilter(whereParts, params, status, 'm');
-  appendLanguageFilter(whereParts, params, language, 'm');
-
-  const ranking = db
-    .prepare(`
-      SELECT
-        m.id,
-        m.title,
-        m.description,
-        m.author,
-        m.cover_url,
-        m.total_chapters,
-        m.publication_status,
-        m.source_lang,
-        m.chapters_consistent,
-        COUNT(DISTINCT f.user_id) AS favorite_count,
-        EXISTS(SELECT 1 FROM favorites f2 WHERE f2.user_id = ? AND f2.manga_id = m.id) AS is_favorited,
-        GROUP_CONCAT(DISTINCT g.name) AS genres,
-        (
-          SELECT GROUP_CONCAT(DISTINCT uc.name)
-          FROM user_manga_categories umc
-          JOIN user_categories uc ON uc.id = umc.category_id
-          WHERE umc.user_id = ? AND umc.manga_id = m.id
-        ) AS user_categories
-      FROM mangas m
-      LEFT JOIN favorites f ON f.manga_id = m.id
-      LEFT JOIN manga_categories mg ON mg.manga_id = m.id
-      LEFT JOIN categories g ON g.id = mg.category_id
-      WHERE ${whereParts.join(' AND ')}
-      GROUP BY m.id
-      ORDER BY favorite_count DESC, m.title ASC
-      LIMIT 50
-    `)
-    .all(...params)
-    .map((row, index) => ({
-      rank: index + 1,
-      ...serializeMangaRow(row)
-    }));
-
-  return res.json({ ranking });
-});
-
 app.get('/api/admin/catalog/health', requireAuth, requireAdmin, async (_req, res) => {
   try {
     const totalMangas = db.prepare('SELECT COUNT(*) as count FROM mangas').get().count;
     const missingCover = db.prepare('SELECT COUNT(*) as count FROM mangas WHERE cover_url IS NULL OR cover_url = \'\'').get().count;
     const missingDescription = db.prepare('SELECT COUNT(*) as count FROM mangas WHERE description IS NULL OR description = \'\'').get().count;
     const missingGenres = db.prepare('SELECT COUNT(*) as count FROM mangas m WHERE NOT EXISTS (SELECT 1 FROM manga_categories mc WHERE mc.manga_id = m.id)').get().count;
-    const duplicatedTitleGroups = 0; // Placeholder ou implementar lógica real de duplicados se necessário
+    const duplicatedTitleGroups = db.prepare(`
+      SELECT COUNT(*) as count FROM (
+        SELECT normalized_title FROM mangas
+        GROUP BY normalized_title
+        HAVING COUNT(*) > 1
+      )
+    `).get().count;
 
     return res.json({
       health: {
@@ -6208,6 +4036,71 @@ app.get('/api/admin/catalog/health', requireAuth, requireAdmin, async (_req, res
     });
   } catch (err) {
     return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/admin/catalog/duplicates', requireAuth, requireAdmin, (req, res) => {
+  const groups = db.prepare(`
+    SELECT normalized_title, COUNT(*) as count
+    FROM mangas
+    GROUP BY normalized_title
+    HAVING COUNT(*) > 1
+    ORDER BY count DESC
+    LIMIT 100
+  `).all();
+
+  const detailedGroups = groups.map((g) => {
+    const members = db.prepare(`
+      SELECT id, title, author, cover_url, total_chapters, source_lang
+      FROM mangas
+      WHERE normalized_title = ?
+      ORDER BY total_chapters DESC, id ASC
+    `).all(g.normalized_title);
+
+    return {
+      normalizedTitle: g.normalized_title,
+      count: g.count,
+      members
+    };
+  });
+
+  return res.json({ groups: detailedGroups });
+});
+
+app.patch('/api/admin/mangas/:id', requireAuth, requireAdmin, (req, res) => {
+  const mangaId = Number(req.params.id);
+  const { title } = req.body || {};
+
+  if (!Number.isInteger(mangaId)) {
+    return res.status(400).json({ error: 'Invalid mangaId.' });
+  }
+
+  if (!title || typeof title !== 'string') {
+    return res.status(400).json({ error: 'Título inválido.' });
+  }
+
+  const normalized = title
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+  try {
+    db.prepare('UPDATE mangas SET title = ?, normalized_title = ? WHERE id = ?')
+      .run(title, normalized, mangaId);
+    
+    // Invalida cache de capítulos se existir (embora o título não mude os capítulos, a resposta serializada contém o título)
+    if (typeof invalidateMangaChaptersCache === 'function') {
+      invalidateMangaChaptersCache(mangaId);
+    }
+
+    return res.json({ success: true, title, normalizedTitle: normalized });
+  } catch (error) {
+    if (error.message.includes('UNIQUE constraint failed')) {
+      return res.status(409).json({ error: 'Este título já está em uso por outro mangá.' });
+    }
+    return res.status(500).json({ error: error.message });
   }
 });
 
@@ -6313,13 +4206,28 @@ app.post('/api/admin/sync/run', requireAuth, requireAdmin, (req, res) => {
   const result = runSync(trigger);
   if (!result.started) {
     return res.status(409).json({
-      error: 'Sincronização já está em execução.',
+      error: 'Sync is already running.',
       sync: getSyncStatus()
     });
   }
 
   return res.status(202).json({
-    message: 'Sincronização iniciada.',
+    message: 'Sync started.',
+    sync: getSyncStatus()
+  });
+});
+
+app.post('/api/admin/sync/stop', requireAuth, requireAdmin, (_req, res) => {
+  const stopped = stopSync();
+  if (!stopped) {
+    return res.status(409).json({
+      error: 'No sync process is currently running.',
+      sync: getSyncStatus()
+    });
+  }
+
+  return res.json({
+    message: 'Sync stop signal sent.',
     sync: getSyncStatus()
   });
 });
@@ -6333,7 +4241,9 @@ app.get('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
         u.email,
         u.last_ip,
         u.is_admin,
+        u.is_owner,
         u.created_at,
+        u.last_seen_at,
         EXISTS(
           SELECT 1
           FROM banned_ips bi
@@ -6359,9 +4269,11 @@ app.get('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
       username: row.username,
       email: row.email,
       lastIp: normalizeIpAddress(row.last_ip),
-      isAdmin: row.is_admin === 1,
+      isAdmin: row.is_admin === 1 || row.is_owner === 1,
+      isOwner: row.is_owner === 1,
       isIpBanned: row.is_ip_banned === 1,
       createdAt: row.created_at,
+      lastSeenAt: row.last_seen_at,
       commentsCount: row.comments_count || 0,
       reportsCount: row.reports_count || 0
     }));
@@ -6381,16 +4293,16 @@ app.patch('/api/admin/users/:id/admin', requireAuth, requireAdmin, (req, res) =>
 
   // Não pode remover o DONO do admin
   if (isUserOwner(userId) && !isAdmin) {
-    return res.status(403).json({ error: 'O DONO não pode ser removido do admin.' });
+    return res.status(403).json({ error: 'The OWNER cannot be removed from admin.' });
   }
 
   if (!Number.isInteger(userId)) {
-    return res.status(400).json({ error: 'ID de usuário inválido.' });
+    return res.status(400).json({ error: 'Invalid user ID.' });
   }
 
-  const user = db.prepare('SELECT id, username, email, created_at, is_admin FROM users WHERE id = ?').get(userId);
+  const user = db.prepare('SELECT id, username, email, created_at, is_admin, last_seen_at FROM users WHERE id = ?').get(userId);
   if (!user) {
-    return res.status(404).json({ error: 'Usuário não encontrado.' });
+    return res.status(404).json({ error: 'User not found.' });
   }
 
   db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, userId);
@@ -6399,9 +4311,9 @@ app.patch('/api/admin/users/:id/admin', requireAuth, requireAdmin, (req, res) =>
 });
 
 app.post('/api/admin/users/ban-ip', requireAuth, requireAdmin, (req, res) => {
-  const userIds = normalizeUserIdList(req.body?.userIds);
+  const userIds = normalizeUserIdList(req.body?.userIds ?? req.body?.userId);
   if (userIds.length === 0) {
-    return res.status(400).json({ error: 'Selecione ao menos um usuário.' });
+    return res.status(400).json({ error: 'Select at least one user.' });
   }
 
   const placeholders = userIds.map(() => '?').join(', ');
@@ -6414,13 +4326,13 @@ app.post('/api/admin/users/ban-ip', requireAuth, requireAdmin, (req, res) => {
     .all(...userIds);
 
   if (users.length === 0) {
-    return res.status(404).json({ error: 'Nenhum usuário encontrado para banimento por IP.' });
+    return res.status(404).json({ error: 'No user found for IP ban.' });
   }
 
   // Apenas DONO pode banir IPs de admins ou do DONO
   const hasTargetAdmin = users.some(u => u.is_admin === 1 || u.is_owner === 1);
   if (hasTargetAdmin && !isUserOwner(req.user.userId)) {
-    return res.status(403).json({ error: 'Apenas o DONO pode banir IPs de administradores ou do próprio DONO.' });
+    return res.status(403).json({ error: 'Only the OWNER can ban IPs of admins or the OWNER themselves.' });
   }
 
   const requesterIp = normalizeIpAddress(getRequestIp(req));
@@ -6439,7 +4351,7 @@ app.post('/api/admin/users/ban-ip', requireAuth, requireAdmin, (req, res) => {
   const ipsToBan = Array.from(uniqueIps).filter((ip) => ip && ip !== requesterIp);
 
   if (ipsToBan.length === 0) {
-    return res.status(400).json({ error: 'Nenhum IP válido encontrado para banir.' });
+    return res.status(400).json({ error: 'No valid IP found to ban.' });
   }
 
   const saveBan = db.prepare(`
@@ -6473,12 +4385,12 @@ app.post('/api/admin/users/ban-ip', requireAuth, requireAdmin, (req, res) => {
 app.delete('/api/admin/users/ban-ip', requireAuth, requireAdmin, (req, res) => {
   const ip = normalizeIpAddress(req.body?.ip || '');
   if (!ip) {
-    return res.status(400).json({ error: 'IP inválido para desbloqueio.' });
+    return res.status(400).json({ error: 'Invalid IP for unblocking.' });
   }
 
   const result = db.prepare('DELETE FROM banned_ips WHERE ip = ?').run(ip);
   if (result.changes === 0) {
-    return res.status(404).json({ error: 'IP não encontrado na lista de bloqueio.' });
+    return res.status(404).json({ error: 'IP not found in blocklist.' });
   }
 
   return res.json({
@@ -6488,22 +4400,22 @@ app.delete('/api/admin/users/ban-ip', requireAuth, requireAdmin, (req, res) => {
 });
 
 app.delete('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
-  const requestedIds = normalizeUserIdList(req.body?.userIds);
+  const requestedIds = normalizeUserIdList(req.body?.userIds ?? req.body?.userId);
   const currentUserId = req.user.userId;
+
+  if (requestedIds.length === 0) {
+    return res.status(400).json({ error: 'Select at least one user to delete.' });
+  }
 
   // Apenas DONO pode excluir admins ou o DONO
   const hasTargetAdmin = db.prepare("SELECT COUNT(*) as cnt FROM users WHERE id IN (" + requestedIds.map(() => '?').join(',') + ") AND (is_admin = 1 OR is_owner = 1)").all(...requestedIds)[0]?.cnt > 0;
   if (hasTargetAdmin && !isUserOwner(currentUserId)) {
-    return res.status(403).json({ error: 'Apenas o DONO pode excluir administradores ou o próprio DONO.' });
-  }
-
-  if (requestedIds.length === 0) {
-    return res.status(400).json({ error: 'Selecione ao menos um usuário para apagar.' });
+    return res.status(403).json({ error: 'Only the OWNER can delete admins or the OWNER themselves.' });
   }
 
   const userIds = requestedIds.filter((id) => id !== req.user.userId);
   if (userIds.length === 0) {
-    return res.status(400).json({ error: 'Não é permitido apagar a própria conta neste endpoint.' });
+    return res.status(400).json({ error: 'Deleting your own account is not allowed on this endpoint.' });
   }
 
   const placeholders = userIds.map(() => '?').join(', ');
@@ -6517,7 +4429,7 @@ app.delete('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
     .map((row) => row.id);
 
   if (existingUsers.length === 0) {
-    return res.status(404).json({ error: 'Nenhum usuário encontrado para remoção.' });
+    return res.status(404).json({ error: 'No user found for removal.' });
   }
 
   const removeUser = db.prepare('DELETE FROM users WHERE id = ?');
@@ -6566,15 +4478,15 @@ app.get('/api/admin/comments', requireAuth, requireAdmin, (req, res) => {
 app.delete('/api/admin/comments/:id', requireAuth, requireAdmin, (req, res) => {
   const commentId = Number(req.params.id);
   if (!Number.isInteger(commentId)) {
-    return res.status(400).json({ error: 'ID de comentário inválido.' });
+    return res.status(400).json({ error: 'Invalid comment ID.' });
   }
 
   const result = db.prepare('DELETE FROM chapter_comments WHERE id = ?').run(commentId);
   if (result.changes === 0) {
-    return res.status(404).json({ error: 'Comentário não encontrado.' });
+    return res.status(404).json({ error: 'Comment not found.' });
   }
 
-  return res.json({ message: 'Comentário removido com sucesso.' });
+  return res.json({ message: 'Comment removed successfully.' });
 });
 
 app.get('/api/admin/reports', requireAuth, requireAdmin, (req, res) => {
@@ -6587,6 +4499,7 @@ app.get('/api/admin/reports', requireAuth, requireAdmin, (req, res) => {
         cr.target_id,
         cr.reason,
         cr.details,
+        cr.context,
         cr.status,
         cr.admin_notes,
         cr.created_at,
@@ -6611,7 +4524,7 @@ app.get('/api/admin/reports', requireAuth, requireAdmin, (req, res) => {
 app.delete('/api/admin/reports/:id', requireAuth, requireAdmin, (req, res) => {
   const reportId = Number(req.params.id);
   if (!Number.isInteger(reportId)) {
-    return res.status(400).json({ error: 'ID de denúncia inválido.' });
+    return res.status(400).json({ error: 'Invalid report ID.' });
   }
   const existing = db.prepare('SELECT id FROM content_reports WHERE id = ?').get(reportId);
   if (!existing) {
@@ -6624,14 +4537,34 @@ app.delete('/api/admin/reports/:id', requireAuth, requireAdmin, (req, res) => {
 app.patch('/api/admin/reports/:id', requireAuth, requireAdmin, (req, res) => {
   const reportId = Number(req.params.id);
   const action = String(req.body?.action || '').trim().toLowerCase();
+  const requestedStatus = req.body?.status === undefined
+    ? null
+    : String(req.body.status).trim().toLowerCase();
 
   if (!Number.isInteger(reportId)) {
-    return res.status(400).json({ error: 'ID de denúncia inválido.' });
+    return res.status(400).json({ error: 'Invalid report ID.' });
   }
 
   const existing = db.prepare('SELECT id, target_type, target_id FROM content_reports WHERE id = ?').get(reportId);
   if (!existing) {
     return res.status(404).json({ error: 'Denúncia não encontrada.' });
+  }
+
+  if (requestedStatus !== null) {
+    if (!REPORT_STATUSES.has(requestedStatus)) {
+      return res.status(400).json({ error: 'Invalid report status.' });
+    }
+    db.prepare(`
+      UPDATE content_reports
+      SET status = ?, updated_at = datetime('now'),
+          resolved_by = CASE WHEN ? IN ('resolved', 'dismissed') THEN ? ELSE NULL END
+      WHERE id = ?
+    `).run(requestedStatus, requestedStatus, req.user.userId, reportId);
+    return res.json({ message: 'Report status updated.', status: requestedStatus });
+  }
+
+  if (!['ban_manga', 'ban_user', 'delete_comment'].includes(action)) {
+    return res.status(400).json({ error: 'Invalid report action or status.' });
   }
 
   if (action === 'ban_manga' && existing.target_type === 'manga') {
@@ -6714,6 +4647,98 @@ app.delete('/api/admin/feedback/:id', requireAuth, requireAdmin, (req, res) => {
   return res.json({ message: 'Feedback deletado.' });
 });
 
+app.patch('/api/admin/feedback/:id', requireAuth, requireAdmin, (req, res) => {
+  const feedbackId = Number(req.params.id);
+  if (!Number.isInteger(feedbackId)) {
+    return res.status(400).json({ error: 'Invalid feedback ID.' });
+  }
+  const existing = db.prepare('SELECT id, user_id, category, message FROM feedback_messages WHERE id = ?').get(feedbackId);
+  if (!existing) {
+    return res.status(404).json({ error: 'Feedback not found.' });
+  }
+  const allowedStatuses = new Set(['new', 'reviewing', 'resolved']);
+  const nextStatus = allowedStatuses.has(String(req.body?.status || '').trim().toLowerCase())
+    ? String(req.body.status).trim().toLowerCase()
+    : 'resolved';
+  const adminNotes = normalizeLongText(req.body?.adminNotes, 2000);
+
+  db.prepare(`
+    UPDATE feedback_messages
+    SET status = ?, admin_notes = ?, reviewed_by = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(nextStatus, adminNotes, req.user.userId, feedbackId);
+
+  // Notify the user about the admin response / update
+  if (Number.isInteger(Number(existing.user_id)) && Number(existing.user_id) > 0) {
+    const preview = adminNotes
+      ? adminNotes.slice(0, 180)
+      : `Seu feedback (${existing.category || 'geral'}) foi marcado como ${nextStatus}.`;
+    const payload = JSON.stringify({
+      feedbackId,
+      category: existing.category || 'general',
+      status: nextStatus,
+      adminNotes
+    });
+    db.prepare(`
+      INSERT INTO user_notifications (
+        user_id, manga_id, type, title, body, chapter_count, payload_json, created_at
+      )
+      VALUES (?, NULL, 'feedback_reply', ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(user_id, type, manga_id, chapter_count) DO UPDATE SET
+        body = excluded.body,
+        payload_json = excluded.payload_json,
+        read_at = NULL,
+        created_at = datetime('now')
+    `).run(
+      existing.user_id,
+      'Resposta ao seu feedback',
+      preview,
+      feedbackId,
+      payload
+    );
+  }
+
+  return res.json({ id: feedbackId, status: nextStatus, adminNotes });
+});
+
+app.get('/api/admin/downloads', requireAuth, requireAdmin, (_req, res) => {
+  const downloads = db.prepare(`
+    SELECT
+      dm.manga_id AS mangaId,
+      m.title AS title,
+      dm.storage_key AS storageKey,
+      dm.file_format AS fileFormat,
+      dm.status AS status,
+      dm.chapters_count AS chaptersCount,
+      dm.pages_count AS pagesCount,
+      dm.downloaded_at AS downloadedAt,
+      dm.updated_at AS updatedAt
+    FROM downloaded_mangas dm
+    JOIN mangas m ON m.id = dm.manga_id
+    ORDER BY dm.updated_at DESC
+    LIMIT 300
+  `).all();
+
+  return res.json({ downloads });
+});
+
+app.post('/api/admin/cache/clear', requireAuth, requireAdmin, (_req, res) => {
+  try { mangaChaptersResponseCache.clear(); } catch {}
+  try { chapterPagesCache.clear(); } catch {}
+  try { externalJsonCache.clear(); } catch {}
+  return res.json({ cleared: true, message: 'Server memory caches cleared.' });
+});
+
+app.post('/api/admin/sources/health/reset', requireAuth, requireAdmin, (_req, res) => {
+  const result = db.prepare(`
+    UPDATE source_health
+    SET status = 'unknown', failure_count = 0, last_error = '', updated_at = datetime('now')
+    WHERE status = 'down'
+  `).run();
+  try { mangaChaptersResponseCache.clear(); } catch {}
+  return res.json({ resetCount: Number(result?.changes) || 0 });
+});
+
 // Endpoints para banned-mangas
 app.get('/api/admin/banned-mangas', requireAuth, requireAdmin, (_req, res) => {
   const bannedMangas = db.prepare(`
@@ -6732,27 +4757,93 @@ app.get('/api/admin/banned-mangas', requireAuth, requireAdmin, (_req, res) => {
   res.json({ bannedMangas });
 });
 
+app.post('/api/admin/mangas/merge', requireAuth, requireAdmin, (req, res) => {
+  const targetMangaId = Number(req.body.targetMangaId);
+  const sourceMangaIds = Array.isArray(req.body.sourceMangaIds)
+    ? req.body.sourceMangaIds.map(Number).filter((id) => Number.isInteger(id) && id > 0 && id !== targetMangaId)
+    : [];
+
+  if (!Number.isInteger(targetMangaId) || targetMangaId <= 0) {
+    return res.status(400).json({ error: 'ID do mangá alvo inválido.' });
+  }
+
+  if (sourceMangaIds.length === 0) {
+    return res.status(400).json({ error: 'Nenhum mangá de origem fornecido para unificação.' });
+  }
+
+  const targetManga = db.prepare('SELECT id FROM mangas WHERE id = ?').get(targetMangaId);
+  if (!targetManga) {
+    return res.status(404).json({ error: 'Mangá alvo não encontrado.' });
+  }
+
+  db.transaction(() => {
+    sourceMangaIds.forEach((sourceId) => {
+      // Tabelas que aceitam simples UPDATE
+      db.prepare('UPDATE manga_origins SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE manga_aliases SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE reading_history SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE page_comments SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE chapter_comments SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE user_notifications SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE manga_source_cache SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE manga_source_overrides SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE downloaded_chapters SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('UPDATE downloaded_chapter_aliases SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+
+      // Tabelas com restrições de unicidade (UPDATE OR IGNORE + DELETE)
+      db.prepare('UPDATE OR IGNORE library_entries SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('DELETE FROM library_entries WHERE manga_id = ?').run(sourceId);
+
+      db.prepare('UPDATE OR IGNORE favorites SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('DELETE FROM favorites WHERE manga_id = ?').run(sourceId);
+
+      db.prepare('UPDATE OR IGNORE manga_categories SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('DELETE FROM manga_categories WHERE manga_id = ?').run(sourceId);
+
+      db.prepare('UPDATE OR IGNORE manga_languages SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('DELETE FROM manga_languages WHERE manga_id = ?').run(sourceId);
+
+      db.prepare('UPDATE OR IGNORE page_bookmarks SET manga_id = ? WHERE manga_id = ?').run(targetMangaId, sourceId);
+      db.prepare('DELETE FROM page_bookmarks WHERE manga_id = ?').run(sourceId);
+
+      // Limpa dados de download do mangá de origem (os arquivos podem ficar órfãos mas o DB fica limpo)
+      db.prepare('DELETE FROM downloaded_mangas WHERE manga_id = ?').run(sourceId);
+
+      // Finalmente, deleta o mangá de origem
+      db.prepare('DELETE FROM mangas WHERE id = ?').run(sourceId);
+    });
+  })();
+
+  invalidateMangaChaptersCache(targetMangaId);
+
+  res.json({ success: true, message: 'Registros unificados com sucesso.' });
+});
+
 app.post('/api/admin/banned-mangas', requireAuth, requireAdmin, (req, res) => {
   const mangaId = Number(req.body?.mangaId);
   const reason = String(req.body?.reason || 'admin ban').trim();
-  
+
   if (!Number.isInteger(mangaId)) {
-    return res.status(400).json({ error: 'mangaId inválido.' });
+    return res.status(400).json({ error: 'Invalid mangaId.' });
   }
-  
-  db.prepare(`
-    INSERT OR IGNORE INTO banned_mangas (manga_id, reason, banned_by, created_at)
-    VALUES (?, ?, ?, datetime('now'))
-  `).run(mangaId, reason, req.user.userId);
-  
+
+  db.transaction(() => {
+    db.prepare(`
+      INSERT OR IGNORE INTO banned_mangas (manga_id, reason, banned_by, created_at)
+      VALUES (?, ?, ?, datetime('now'))
+    `).run(mangaId, reason, req.user.userId);
+
+    // Remove o mangá do catálogo imediatamente
+    db.prepare('DELETE FROM mangas WHERE id = ?').run(mangaId);
+  })();
+
   invalidateBannedMangasCache();
   res.json({ success: true });
 });
-
 app.delete('/api/admin/banned-mangas/:id', requireAuth, requireAdmin, (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id)) {
-    return res.status(400).json({ error: 'ID inválido.' });
+    return res.status(400).json({ error: 'Invalid ID.' });
   }
   db.prepare('DELETE FROM banned_mangas WHERE id = ?').run(id);
   invalidateBannedMangasCache();
@@ -6809,7 +4900,7 @@ app.get('/api/admin/mangas', requireAuth, requireAdmin, (req, res) => {
 app.post('/api/admin/banned-users', requireAuth, requireAdmin, (req, res) => {
   const { userId, reason } = req.body;
   if (!userId) {
-    return res.status(400).json({ error: 'userId é obrigatório.' });
+    return res.status(400).json({ error: 'userId is required.' });
   }
 
   // Verificar se o alvo é Admin ou Dono
@@ -6840,6 +4931,12 @@ app.post('/api/admin/maintenance', requireAuth, requireAdmin, (req, res) => {
     `).run(`-${days}`).changes;
     return res.json({ success: true, deleted });
   }
+  if (action === 'cleanup-orphans') {
+    const count = db.prepare('SELECT COUNT(*) as c FROM mangas WHERE id NOT IN (SELECT DISTINCT manga_id FROM manga_origins)').get().c;
+    if (count === 0) return res.json({ success: true, removed: 0, message: 'Nenhum mangá órfão.' });
+    cleanupOrphanMangas();
+    return res.json({ success: true, removed: count });
+  }
   res.status(400).json({ error: 'Ação inválida.' });
 });
 
@@ -6851,7 +4948,7 @@ app.delete('/api/admin/banned-users/:id', requireAuth, requireAdmin, (req, res) 
 
 app.get('/api/health', health);
 
-app.post('/api/admin/migrate-nsfw', requireAdmin, (_req, res) => {
+app.post('/api/admin/migrate-nsfw', requireAuth, requireAdmin, (_req, res) => {
   const allMangas = db.prepare(`
     SELECT m.id, m.genres, m.categories
     FROM mangas m
@@ -6879,27 +4976,22 @@ app.get(/.*/, (_req, res) => {
 
 const server = app.listen(PORT, () => {
   // eslint-disable-next-line no-console
-  console.log(`Quadroz iniciado em http://localhost:${PORT}`);
-  if (process.env.DISABLE_DAILY_SYNC !== '1') {
-    startDailySyncScheduler();
-  }
+  // Sync desabilitado - rode manualmente pelo painel Admin
+  // startDailySyncScheduler();
 });
 
 function gracefulShutdown(signal) {
   // eslint-disable-next-line no-console
-  console.log(`\n${signal} recebido, encerrando gracefully...`);
   if (db) {
     db.pragma('wal_checkpoint(TRUNCATE)');
     db.close();
   }
   server.close(() => {
     // eslint-disable-next-line no-console
-    console.log('Servidor fechado');
     process.exit(0);
   });
   setTimeout(() => {
     // eslint-disable-next-line no-console
-    console.log('Forçando salida');
     process.exit(1);
   }, 10000);
 }

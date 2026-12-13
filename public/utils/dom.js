@@ -23,8 +23,16 @@ export function showToast(message) {
   }, 3000);
 }
 
+/**
+ * Safely sets innerHTML using DOMPurify to prevent XSS.
+ */
+export function safeRender(element, html) {
+  if (!element) return;
+  element.innerHTML = DOMPurify.sanitize(html);
+}
+
 export function emptyHtml(message) {
-  return `<div class="empty">${message}</div>`;
+  return `<p class="empty">${message}</p>`;
 }
 
 export function updateModalBodyLock() {
@@ -33,7 +41,7 @@ export function updateModalBodyLock() {
     return;
   }
 
-  const hasOpenModal = [els.libraryFiltersModal, els.mangaCategoriesModal, els.appDialogModal].some(
+  const hasOpenModal = [els.libraryFiltersModal, els.mangaCategoriesModal, els.appDialogModal, els.notificationsModal].some(
     (modal) => modal && !modal.classList.contains('hidden')
   );
   document.body.style.overflow = hasOpenModal ? 'hidden' : '';
@@ -81,8 +89,8 @@ export function clearReaderImageObserver() {
 
 export function updateDiscoverLoadMoreVisibility() {
   if (!els.discoverLoadMore) return;
-
-  const shouldShow = state.view === 'discover' && state.mangas.length > 0 && (state.discover.hasMore || state.discover.isLoadingMore);
+  const hasMangas = state.mangas.length > 0 || state.recommendations.length > 0;
+  const shouldShow = state.view === 'discover' && hasMangas && (state.discover.hasMore || state.discover.isLoadingMore);
   els.discoverLoadMore.classList.toggle('hidden', !shouldShow);
   els.discoverLoadMore.textContent = state.discover.isLoadingMore ? 'Loading more manga...' : '';
 }

@@ -1,3 +1,5 @@
+import { FALLBACK_COVER } from '../state.js';
+
 const BLUR_PLACEHOLDER_DATA_URI =
   'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjQiIGhlaWdodD0iOTYiIHZpZXdCb3g9IjAgMCA2NCA5NiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjY0IiB5Mj0iOTYiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj48c3RvcCBzdG9wLWNvbG9yPSIjMTEyMDM0Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMGQxODJhIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9Ijk2IiBmaWxsPSJ1cmwoI2cpIi8+PC9zdmc+';
 
@@ -25,6 +27,10 @@ function loadImage(el) {
     () => {
       el.classList.remove('lazy-image-loading');
       el.classList.add('lazy-image-error');
+      // Restaura fallback se a imagem real falhar
+      if (el.dataset.lazyLoaded !== '1') {
+        el.src = FALLBACK_COVER;
+      }
     },
     { once: true }
   );

@@ -17,23 +17,23 @@ export function truncateText(value, limit = 220) {
 
 export function formatStatusLabel(status) {
   const normalized = String(status || '').toLowerCase();
-  if (normalized === 'completed') return 'Completo';
+  if (normalized === 'completed') return 'Completed';
   if (normalized === 'ongoing') return 'Ongoing';
-  if (normalized === 'hiatus') return 'Hiato';
-  if (normalized === 'cancelled') return 'Cancelado';
-  return 'Status desconhecido';
+  if (normalized === 'hiatus') return 'Hiatus';
+  if (normalized === 'cancelled') return 'Cancelled';
+  return 'Unknown status';
 }
 
 export function formatLanguageLabel(lang) {
   const normalized = String(lang || '').toLowerCase();
-  if (!normalized) return 'Idioma desconhecido';
-  if (normalized === 'pt-br') return 'Português (BR)';
-  if (normalized === 'pt') return 'Português';
-  if (normalized === 'en') return 'Inglês';
-  if (normalized === 'es') return 'Espanhol';
-  if (normalized === 'ja') return 'Japonês';
-  if (normalized === 'ko') return 'Coreano';
-  if (normalized === 'zh') return 'Chinês';
+  if (!normalized) return 'Unknown language';
+  if (normalized === 'pt-br') return 'Portuguese (BR)';
+  if (normalized === 'pt') return 'Portuguese';
+  if (normalized === 'en') return 'English';
+  if (normalized === 'es') return 'Spanish';
+  if (normalized === 'ja') return 'Japanese';
+  if (normalized === 'ko') return 'Korean';
+  if (normalized === 'zh') return 'Chinese';
   return normalized.toUpperCase();
 }
 
@@ -45,7 +45,7 @@ export function formatDateTime(value) {
   const parsed = new Date(normalized);
   if (Number.isNaN(parsed.getTime())) return iso;
 
-  return parsed.toLocaleString('pt-BR', {
+  return parsed.toLocaleString('en-US', {
     day: '2-digit',
     month: '2-digit',
     hour: '2-digit',
@@ -59,11 +59,11 @@ export function formatReportReason(reason) {
   if (normalized === 'missing_chapters') return 'Missing chapters';
   if (normalized === 'source_mismatch') return 'Source mismatch';
   if (normalized === 'bug') return 'Bug';
-  if (normalized === 'other') return 'Outro';
+  if (normalized === 'other') return 'Other';
   return normalized || 'not informed';
 }
 
-export function formatCategories(categories, emptyLabel = 'Sem categoria', chipClass = '') {
+export function formatCategories(categories, emptyLabel = 'No category', chipClass = '') {
   const normalizedClass = String(chipClass || '').trim();
   const classAttr = normalizedClass ? `chip ${normalizedClass}` : 'chip';
 
@@ -113,4 +113,11 @@ export function coverSrc(url) {
   if (rawUrl.startsWith('data:') || rawUrl.startsWith('/') || rawUrl.startsWith('blob:')) return rawUrl;
   if (rawUrl.includes('/api/image-proxy')) return rawUrl;
   return `/api/image-proxy?url=${encodeURIComponent(rawUrl)}`;
+}
+
+export function mangaCoverSrc(mangaId) {
+  const id = Number(mangaId);
+  return Number.isInteger(id) && id > 0
+    ? `/api/mangas/${id}/cover`
+    : FALLBACK_COVER;
 }

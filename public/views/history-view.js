@@ -1,14 +1,14 @@
 import { state, els } from '../state.js';
 import { request, authHeaders } from '../services/request.js';
 import { 
-  formatStatusLabel, formatLanguageLabel, formatDateTime, coverSrc 
+  formatStatusLabel, formatLanguageLabel, formatDateTime, mangaCoverSrc 
 } from '../utils/format.js';
 import { emptyHtml, observeLazyImages, showToast } from '../utils/dom.js';
 
 export function renderHistoryItems(history, helpers, fallbackCover) {
   const list = Array.isArray(history) ? history : [];
   if (list.length === 0) {
-    return helpers.emptyHtml('Seu histórico de leitura ainda está vazio.');
+    return helpers.emptyHtml('Your reading history is still empty.');
   }
 
   return list
@@ -18,8 +18,8 @@ export function renderHistoryItems(history, helpers, fallbackCover) {
         <img
           class="history-cover lazy-image"
           src="${fallbackCover}"
-          data-src="${helpers.coverSrc(item.coverUrl)}"
-          alt="Capa de ${helpers.escapeHtml(item.title)}"
+          data-src="${helpers.mangaCoverSrc(item.mangaId)}"
+          alt="Cover of ${helpers.escapeHtml(item.title)}"
           loading="lazy"
           decoding="async"
           data-action="history-open-details"
@@ -27,16 +27,21 @@ export function renderHistoryItems(history, helpers, fallbackCover) {
         />
         <button class="history-content" data-action="history-open-reader" data-history-id="${item.id}">
           <h3 class="history-title">${helpers.escapeHtml(item.title)}</h3>
-          <p class="history-meta">${helpers.escapeHtml(item.author || 'Autor desconhecido')} • ${helpers.formatStatusLabel(
+          <p class="history-meta">${helpers.escapeHtml(item.author || 'Unknown author')} • ${helpers.formatStatusLabel(
             item.publicationStatus
           )} • ${helpers.formatLanguageLabel(item.sourceLanguage || item.sourceLang)}</p>
-          <p class="history-meta">Fonte ${helpers.escapeHtml(item.sourceName || 'Desconhecida')}</p>
-          <p class="history-meta">Capítulo ${helpers.escapeHtml(String(item.chapterNumber))} • Página ${item.pageIndex}</p>
-          <p class="history-meta">Acessado em ${helpers.escapeHtml(helpers.formatDateTime(item.updatedAt))}</p>
+          <p class="history-meta">Source: ${helpers.escapeHtml(item.sourceName || 'Unknown')}</p>
+          <p class="history-meta">Chapter ${helpers.escapeHtml(String(item.chapterNumber))} • Page ${item.pageIndex}</p>
+          <p class="history-meta">Accessed on ${helpers.escapeHtml(helpers.formatDateTime(item.updatedAt))}</p>
         </button>
-        <button class="btn btn-danger history-remove-btn" data-action="history-remove-item" data-history-id="${item.id}">
-          Remover
-        </button>
+        <div class="history-item-actions">
+          <button class="btn" data-action="history-open-details" data-manga-id="${item.mangaId}">
+            Details
+          </button>
+          <button class="btn btn-danger history-remove-btn" data-action="history-remove-item" data-history-id="${item.id}">
+            Remove
+          </button>
+        </div>
       </article>
     `
     )
@@ -65,7 +70,7 @@ export function renderHistory() {
     state.history,
     {
       emptyHtml,
-      coverSrc,
+      mangaCoverSrc,
       escapeHtml: (str) => str, // Simple escape if not imported
       formatStatusLabel,
       formatLanguageLabel,
@@ -88,7 +93,7 @@ export async function handleRemoveHistoryItem(historyId) {
     });
     state.history = state.history.filter((item) => Number(item.id) !== targetId);
     renderHistory();
-    showToast('Item removido do histórico.');
+    showToast('Item removed from history.');
   } catch (error) {
     showToast(error.message);
   }
@@ -97,12 +102,12 @@ export async function handleRemoveHistoryItem(historyId) {
 export async function handleClearAllHistory(options = {}) {
   const { showConfirmDialog } = options;
   const confirmed = showConfirmDialog ? await showConfirmDialog({
-    title: 'Limpar histórico',
-    message: 'Isso vai apagar todo o histórico de leitura. Deseja continuar?',
-    confirmText: 'Limpar tudo',
-    cancelText: 'Cancelar',
+    title: 'Clear history',
+    message: 'This will clear all your reading history. Do you want to continue?',
+    confirmText: 'Clear all',
+    cancelText: 'Cancel',
     danger: true
-  }) : confirm('Limpar todo o histórico?');
+  }) : confirm('Clear all history?');
   
   if (!confirmed) return;
 
@@ -113,7 +118,7 @@ export async function handleClearAllHistory(options = {}) {
     });
     state.history = [];
     renderHistory();
-    showToast('Histórico limpo com sucesso.');
+    showToast('History cleared successfully.');
   } catch (error) {
     showToast(error.message);
   }
@@ -129,9 +134,9 @@ export function upsertLocalHistoryEntry(entry, readerState = {}) {
     chapterNumber: Number(entry.chapterNumber) || 1,
     pageIndex: Number(entry.pageIndex) || 1,
     updatedAt: entry.updatedAt || new Date().toISOString(),
-    title: entry.title || readerState.title || 'Mangá',
+    title: entry.title || readerState.title || 'Manga',
     coverUrl: entry.coverUrl || readerState.coverUrl || '',
-    author: entry.author || readerState.author || 'Autor desconhecido',
+    author: entry.author || readerState.author || 'Unknown author',
     sourceId: String(entry.sourceId || readerState.sourceId || '').trim(),
     sourceName: String(entry.sourceName || readerState.sourceName || '').trim(),
     sourceLanguage: entry.sourceLanguage || entry.sourceLang || readerState.sourceLanguage || readerState.sourceLang || '',

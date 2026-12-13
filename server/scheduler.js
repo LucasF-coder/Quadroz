@@ -37,7 +37,6 @@ function scheduleContinuousRestart() {
   clearRestartTimer();
   if (consecutiveFailures >= 10) {
     // eslint-disable-next-line no-console
-    console.log(`[sync] muchas falhas consecutivas (${consecutiveFailures}), pausando por ${maxRestartDelay / 1000}s`);
     if (maxRestartDelay < MAX_RESTART_DELAY) {
       maxRestartDelay = Math.min(maxRestartDelay * 2, MAX_RESTART_DELAY);
     }
@@ -59,7 +58,6 @@ function runSync(trigger, options = {}) {
     }
     // Se for forçado, mata o processo atual antes de iniciar um novo
     // eslint-disable-next-line no-console
-    console.log(`[sync:${trigger}] interrompendo processo anterior (PID: ${activeSyncChild.pid}) para início forçado.`);
     activeSyncChild.kill('SIGTERM');
     activeSyncChild = null;
   }
@@ -70,7 +68,6 @@ function runSync(trigger, options = {}) {
   const syncScope = process.env.SYNC_SCOPE || 'ongoing';
 
   // eslint-disable-next-line no-console
-  console.log(`[sync:${trigger}] iniciando sincronização de mangás...`);
 
   const child = spawn(process.execPath, [scriptPath], {
     cwd: projectRoot,
@@ -114,7 +111,6 @@ function runSync(trigger, options = {}) {
       exitCode: Number.isInteger(code) ? code : null
     };
 // eslint-disable-next-line no-console
-    console.log(`[sync:${trigger}] finalizado com código ${code}`);
 
     if (code !== 0 && code !== null) {
       consecutiveFailures++;
@@ -169,7 +165,6 @@ function startDailySyncScheduler() {
   const timezone = process.env.SYNC_TIMEZONE || 'America/Sao_Paulo';
   if (continuousModeEnabled) {
     // eslint-disable-next-line no-console
-    console.log('[sync] modo contínuo habilitado; sincronização executará em loop.');
     runSync('startup');
     return;
   }
@@ -185,7 +180,6 @@ function startDailySyncScheduler() {
   );
 
   // eslint-disable-next-line no-console
-  console.log(`[sync] agendado para rodar diariamente às 00:00 (${timezone}).`);
 
   if (process.env.RUN_SYNC_ON_START !== '0') {
     runSync('startup');
@@ -195,7 +189,6 @@ function startDailySyncScheduler() {
 function stopSync() {
   if (activeSyncChild) {
     // eslint-disable-next-line no-console
-    console.log(`[sync] abortando processo atual (PID: ${activeSyncChild.pid})...`);
     activeSyncChild.kill('SIGTERM');
     // activeSyncChild será limpo no callback do evento 'close'
     return true;

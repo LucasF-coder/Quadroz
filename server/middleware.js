@@ -4,14 +4,14 @@ function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization;
   const token = extractBearerToken(authHeader);
   if (!token) {
-    return res.status(401).json({ error: 'Token ausente.' });
+    return res.status(401).json({ error: 'Token missing.' });
   }
 
   try {
     req.user = verifyToken(token);
     return next();
   } catch (err) {
-    return res.status(401).json({ error: 'Token inválido ou expirado.' });
+    return res.status(401).json({ error: 'Invalid or expired token.' });
   }
 }
 
@@ -30,7 +30,15 @@ function attachOptionalUser(req, _res, next) {
   return next();
 }
 
+function requireAdmin(req, res, next) {
+  if (!req.user || !req.user.isAdmin) {
+    return res.status(403).json({ error: 'Access denied. Administrators only.' });
+  }
+  return next();
+}
+
 module.exports = {
   requireAuth,
-  attachOptionalUser
+  attachOptionalUser,
+  requireAdmin
 };

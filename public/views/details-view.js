@@ -1,7 +1,7 @@
 import { state, els, FALLBACK_COVER } from '../state.js';
 import { 
   escapeHtml, formatStatusLabel, formatLanguageLabel, formatCategories, 
-  coverSrc, normalizeUiProfileLanguage 
+  mangaCoverSrc, normalizeUiProfileLanguage 
 } from '../utils/format.js';
 import { 
   observeLazyImages, buildNumberOptions, showToast
@@ -91,6 +91,9 @@ export function renderDetails() {
   const manga = state.details.manga;
   const isLoading = state.details.isLoadingChapters && !manga;
 
+  // Safety: if els.detailsCover or other fundamental elements don't exist, abort
+  if (!els.detailsCover || !els.detailsTitle) return;
+
   if (!manga) {
     els.detailsCover.src = FALLBACK_COVER;
     delete els.detailsCover.dataset.src;
@@ -99,11 +102,6 @@ export function renderDetails() {
     els.detailsMeta.textContent = isLoading ? 'Fetching manga information.' : 'Status and manga information.';
     els.detailsCategories.innerHTML = '';
     els.detailsDescription.textContent = '';
-    els.detailsSourceSelect.innerHTML = isLoading ? '<option value="">Loading...</option>' : '<option value="">Default source</option>';
-    els.detailsSourceSelect.value = '';
-    els.detailsChapterSelect.innerHTML = isLoading ? '<option value="">Loading...</option>' : '<option value="">No chapters</option>';
-    els.detailsPageSelect.innerHTML = '<option value="1">Page 1</option>';
-    els.detailsChapterInfo.textContent = isLoading ? 'Loading chapters...' : 'No chapter selected.';
     els.detailsFavoriteBtn.textContent = 'Favorite';
     els.detailsLibraryBtn.textContent = 'Add to library';
     return;
@@ -122,21 +120,31 @@ export function renderDetails() {
   const selectedPage = Math.max(1, Number(state.details.selectedPage) || 1);
   const pageOptionsMax = Math.max(chapterPages, selectedPage, 1);
   
-  els.detailsCover.src = coverSrc(manga.coverUrl);
+  els.detailsCover.src = mangaCoverSrc(manga.id);
   delete els.detailsCover.dataset.src;
   els.detailsCover.classList.remove('lazy-image');
   
+  const availableLangs = state.details.availableLanguages || [];
+  const langBadges = availableLangs.length > 1 
+    ? `<div class="lang-badges">${availableLangs.map(l => `<span class="lang-badge ${l === state.details.selectedLanguage ? 'active' : ''}">${formatLanguageLabel(l)}</span>`).join('')}</div>`
+    : '';
+
+  const displayedChapterCount = chapters.length > 0
+    ? chapters.length
+    : (state.details.isLoadingChapters ? (manga.totalChapters || 0) : 0);
+
   els.detailsTitle.textContent = manga.title;
-  els.detailsMeta.textContent = `${manga.author || 'Unknown author'} • ${formatStatusLabel(manga.publicationStatus)} • ${manga.totalChapters || 0} chapters • ${formatLanguageLabel(
-    manga.sourceLang || manga.sourceLanguage
-  )}`;
-  els.detailsCategories.innerHTML = formatCategories(manga.genres, 'Sem gênero');
+  els.detailsMeta.innerHTML = `
+    <div>${manga.author || 'Unknown author'} • ${formatStatusLabel(manga.publicationStatus)} • ${displayedChapterCount} chapters • ${formatLanguageLabel(manga.sourceLang || manga.sourceLanguage)}</div>
+    ${langBadges}
+  `;
+  els.detailsCategories.innerHTML = formatCategories(manga.genres, 'No genre');
   els.detailsDescription.textContent = manga.description || 'No description available.';
-  els.detailsFavoriteBtn.textContent = manga.isFavorited ? 'Desfavoritar' : 'Favoritar';
+  els.detailsFavoriteBtn.textContent = manga.isFavorited ? 'Unfavorite' : 'Favorite';
   els.detailsFavoriteBtn.classList.toggle('btn-primary', Boolean(manga.isFavorited));
   els.detailsFavoriteBtn.dataset.mangaId = manga.id;
 
-  els.detailsLibraryBtn.textContent = manga.inLibrary ? 'Na biblioteca' : 'Adicionar biblioteca';
+  els.detailsLibraryBtn.textContent = manga.inLibrary ? 'In library' : 'Add to library';
   els.detailsLibraryBtn.classList.toggle('btn-primary', Boolean(manga.inLibrary));
   els.detailsLibraryBtn.dataset.mangaId = manga.id;
   els.detailsLibraryBtn.dataset.action = manga.inLibrary ? 'remove-library' : 'add-library';
@@ -169,62 +177,95 @@ export function renderDetails() {
   const selectedSourceId = sourceExists ? selectedSourceCandidate : String(sources[0]?.id || '').trim();
   state.details.selectedSourceId = selectedSourceId;
 
-  const sourceOptions = sources
-    .map((source) => {
-      const sId = String(source.id || '').trim();
-      const sName = String(source.name || 'Fonte externa').trim();
-      const sLang = String(source.language || source.sourceLang || '').trim();
-      const chaptersInLanguage = Math.max(0, Number(source.chaptersInLanguage) || 0);
-      const totalChapters = Math.max(chaptersInLanguage, Number(source.totalChapters) || 0);
-      const countLabel = chaptersInLanguage === 1 ? '1 cap.' : `${chaptersInLanguage} caps.`;
-      const totalLabel = totalChapters > chaptersInLanguage ? ` / total ${totalChapters}` : '';
-      const languageLabel = sLang ? ` • ${formatLanguageLabel(sLang)}` : '';
-      return `<option value="${escapeHtml(sId)}">${escapeHtml(`${sName}${languageLabel} (${countLabel}${totalLabel})`)}</option>`;
-    })
-    .join('');
+  if (els.detailsSourceSelect) {
+    const sourceOptions = sources
+      .map((source, index) => {
+        const sId = String(source.id || '').trim();
+        const sName = String(source.name || 'External source').trim();
+        const hiddenUserLabel = `Source ${index + 1}`;
+        const visibleLabel = isAdmin ? sName : hiddenUserLabel;
+        const sLang = String(source.language || source.sourceLang || '').trim();
+        const chaptersInLanguage = Math.max(0, Number(source.chaptersInLanguage) || 0);
+        const totalChapters = Math.max(chaptersInLanguage, Number(source.totalChapters) || 0);
+        const countLabel = chaptersInLanguage === 1 ? '1 chap.' : `${chaptersInLanguage} chaps.`;
+        const totalLabel = totalChapters > chaptersInLanguage ? ` / total ${totalChapters}` : '';
+        const languageLabel = sLang ? ` • ${formatLanguageLabel(sLang)}` : '';
+        return `<option value="${escapeHtml(sId)}" ${sId === selectedSourceId ? 'selected' : ''}>${escapeHtml(`${visibleLabel}${languageLabel} (${countLabel}${totalLabel})`)}</option>`;
+      })
+      .join('');
 
-  els.detailsSourceSelect.innerHTML = sourceOptions || '<option value="">Nenhuma fonte no idioma selecionado</option>';
-  els.detailsSourceSelect.value = selectedSourceId || '';
-
-  const selectedSource = sources.find((source) => String(source.id || '').trim() === selectedSourceId) || null;
-  state.details.selectedSourceName = selectedSource?.name || '';
-  state.details.selectedSourceLanguage = selectedSource?.language || selectedSource?.sourceLang || state.details.selectedLanguage || '';
-
-  const availableDetailLanguages = ['pt-br', 'en', 'es'];
-  const preferredLanguage = normalizeUiProfileLanguage(state.settings.preferredLanguage, 'pt-br');
-  const languageOptions = availableDetailLanguages
-    .map((lang) => `<option value="${lang}">${escapeHtml(formatLanguageLabel(lang))}</option>`)
-    .join('');
-
-  els.detailsLanguageFilter.innerHTML = languageOptions;
-  if (els.detailsLanguageFilter.querySelector(`option[value="${state.details.selectedLanguage}"]`)) {
-    els.detailsLanguageFilter.value = state.details.selectedLanguage;
-  } else {
-    state.details.selectedLanguage = preferredLanguage;
-    els.detailsLanguageFilter.value = preferredLanguage;
+    els.detailsSourceSelect.innerHTML = sourceOptions || '<option value="">No sources</option>';
+    els.detailsSourceSelect.value = selectedSourceId;
   }
 
-  const chapterOptions = chapters
-    .map(
-      (chapter) =>
-        `<option value="${chapter.id}">Cap. ${escapeHtml(chapter.number)}${chapter.title ? ` - ${escapeHtml(chapter.title)}` : ''} (${escapeHtml(
-          formatLanguageLabel(chapter.language)
-        )})</option>`
-    )
+  const mergedLangs = Array.from(new Set([
+    ...(Array.isArray(state.details.availableLanguages) ? state.details.availableLanguages : []),
+    state.details.selectedLanguage
+  ].filter(Boolean)));
+  const langOptions = mergedLangs
+    .map(lang => `<option value="${escapeHtml(lang)}" ${lang === state.details.selectedLanguage ? 'selected' : ''}>${formatLanguageLabel(lang)}</option>`)
     .join('');
+  els.detailsLanguageFilter.innerHTML = langOptions || `<option value="${escapeHtml(state.details.selectedLanguage)}">${formatLanguageLabel(state.details.selectedLanguage)}</option>`;
+  els.detailsLanguageFilter.value = state.details.selectedLanguage;
 
-  els.detailsChapterSelect.innerHTML = chapterOptions || '<option value="">Sem chapters disponíveis</option>';
+  const selectedSource = sources.find((s) => String(s.id || '').trim() === selectedSourceId);
+  if (selectedSource) {
+    state.details.selectedSourceName = selectedSource.name;
+    state.details.selectedSourceLanguage = selectedSource.language || selectedSource.sourceLang;
+  }
+
+  const infoEl = els.detailsChapterInfo;
+  const isChaptersLoading = state.details.isLoadingChapters;
+  const spinnerHtml = `<span class="loading-spinner ${isChaptersLoading ? '' : 'hidden'}"></span>`;
 
   if (selectedChapter) {
-    els.detailsChapterSelect.value = selectedChapter.id;
-    els.detailsPageSelect.innerHTML = buildNumberOptions(pageOptionsMax, selectedPage, 'Pág.');
-    const sourceLabel = selectedSource?.name ? `Fonte ${selectedSource.name} • ` : '';
-    els.detailsChapterInfo.textContent = `${sourceLabel}Capítulo ${selectedChapter.number} • ${formatLanguageLabel(selectedChapter.language)} • ${chapterPages} páginas`;
+    const sourceLabel = isAdmin && selectedSource?.name ? `Source ${selectedSource.name} • ` : '';
+    infoEl.innerHTML = `${spinnerHtml} ${sourceLabel}Chapter ${selectedChapter.number} • ${formatLanguageLabel(selectedChapter.language)} • ${chapterPages} pages`;
   } else {
-    els.detailsPageSelect.innerHTML = '<option value="1">Pág. 1</option>';
-    els.detailsChapterInfo.textContent =
-      sources.length === 0 ? 'Nenhuma fonte disponível no idioma selecionado.' : 'Sem capítulo selecionado.';
+    infoEl.innerHTML = `${spinnerHtml} ${
+      sources.length === 0 ? 'No sources available in the selected language.' : 'No chapter selected.'
+    }`;
   }
+
+  // Lista de capitulos como botoes com estado lido/atual (cross-source por chapterNumber)
+  const readChapterNumbers = new Set(
+    (state.history || [])
+      .filter(h => Number(h.mangaId) === Number(manga.id) && h.chapterNumber != null)
+      .map(h => Number(h.chapterNumber))
+  );
+  const currentChapter = state.details.manga?.progress?.currentChapter;
+  // Bookmark via chapterNumber pra funcionar cross-source
+  const bookmarkedChapterNum = state.details.manga?.bookmark?.chapterNumber;
+
+  const chapterHtml = chapters.map(ch => {
+    const chNum = ch.number || ch.chapterNumber || '?';
+    const chNumVal = Number(ch.chapterNumber);
+    const isSelected = String(ch.id) === String(state.details.selectedChapterId);
+    const isRead = !isNaN(chNumVal) && readChapterNumbers.has(chNumVal);
+    const isCurrent = currentChapter != null && Number(ch.chapterNumber) === Number(currentChapter);
+    const isBookmarked = bookmarkedChapterNum != null && !isNaN(bookmarkedChapterNum) && Number(ch.chapterNumber) === Number(bookmarkedChapterNum);
+    const cls = ['chapter-item', isSelected ? 'active' : '', isRead && !isSelected ? 'read' : ''].filter(Boolean).join(' ');
+    const bookmarkSvg = '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>';
+    const currentSvg = '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>';
+    const icon = isBookmarked ? bookmarkSvg : isCurrent ? currentSvg : '';
+    const iconTitle = isBookmarked ? 'Capítulo marcado' : isCurrent ? 'Capítulo atual' : '';
+    const iconHtml = icon ? `<span class="chapter-bookmark" title="${iconTitle}">${icon}</span>` : '';
+    return `
+      <div class="${cls}" data-action="select-chapter" data-chapter-id="${escapeHtml(String(ch.id))}">
+        ${iconHtml}
+        <div class="chapter-main">
+          <span class="chapter-number">Chap. ${escapeHtml(String(chNum))}</span>
+          <span class="chapter-lang">${formatLanguageLabel(ch.language)}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  els.detailsChapterList.innerHTML = chapterHtml || '<p class="empty">No chapters found.</p>';
+
+  // Scroll para o capitulo ativo/selecionado
+  const activeEl = els.detailsChapterList?.querySelector('.chapter-item.active') || els.detailsChapterList?.querySelector('.chapter-item');
+  if (activeEl) activeEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 
   observeLazyImages(els.detailsView);
 }
@@ -261,16 +302,18 @@ export async function openDetails(mangaId, resumeFromLibrary = false, callbacks 
   const preview = findMangaPreviewById(nextMangaId);
   if (preview) {
     state.details.manga = preview;
-    const previewSourceId = String(preview?.progress?.sourceId || preview?.sourceId || '').trim();
-    const previewSourceLanguage = normalizeUiProfileLanguage(
-      preview?.progress?.sourceLanguage || preview?.sourceLanguage || preview?.sourceLang,
-      state.settings.preferredLanguage || 'pt-br'
-    );
-    if (previewSourceId) {
-      state.details.selectedSourceId = previewSourceId;
-    }
-    if (previewSourceLanguage) {
-      state.details.selectedLanguage = previewSourceLanguage;
+    if (isDifferentManga) {
+      const previewSourceId = String(preview?.progress?.sourceId || preview?.sourceId || '').trim();
+      const previewSourceLanguage = normalizeUiProfileLanguage(
+        preview?.progress?.sourceLanguage || preview?.sourceLanguage || preview?.sourceLang,
+        state.settings.preferredLanguage || 'pt-br'
+      );
+      if (previewSourceId) {
+        state.details.selectedSourceId = previewSourceId;
+      }
+      if (previewSourceLanguage) {
+        state.details.selectedLanguage = previewSourceLanguage;
+      }
     }
   }
 

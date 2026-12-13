@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=20260426-02" />
+    <link rel="stylesheet" href="/styles.css?v=20261213-02" />
   </head>
   <body>
     <div id="toast" class="toast hidden"></div>
@@ -29,6 +29,7 @@
         <button class="tab" data-view="library">Library</button>
         <button class="tab" data-view="history">History</button>
         <button class="tab" data-view="ranking">Ranking</button>
+        <button class="tab" data-view="profile">Profile</button>
         <button class="tab" data-view="settings">Settings</button>
         <button class="tab hidden" data-view="admin" id="adminTab">Admin</button>
         <button class="tab hidden" data-view="details" id="detailsTab">Details</button>
@@ -36,7 +37,18 @@
       </nav>
 
       <div class="user-box">
-        <div class="user-meta">
+        <button
+          id="notificationsBellBtn"
+          class="icon-btn"
+          data-action="notifications-open"
+          aria-label="Notifications"
+          title="Notifications"
+        >
+          <span class="icon-btn-symbol"><svg class="ui-icon" style="width:18px;height:18px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></span>
+          <span id="notificationsBadge" class="icon-btn-badge hidden">0</span>
+        </button>
+        <div id="topbarUserAvatar" data-action="open-my-profile" style="cursor:pointer;" title="Meu Perfil"></div>
+        <div class="user-meta" data-action="open-my-profile" style="cursor:pointer;" title="Meu Perfil">
           <span class="user-label">Logged in as</span>
           <strong id="userName">-</strong>
         </div>
@@ -83,7 +95,7 @@
             </label>
             <label>
               Password
-              <input name="password" type="password" placeholder="Minimum 8 characters" minlength="8" required />
+              <input name="password" type="password" placeholder="8+ characters, letters and numbers" minlength="8" pattern="(?=.*[A-Za-z])(?=.*\d).{8,}" title="Use at least 8 characters, including letters and numbers." required />
             </label>
             <label>
               Preferred Language
@@ -99,6 +111,15 @@
       </section>
 
       <section id="contentSection" class="content hidden">
+        <script>
+          try {
+            if (localStorage.getItem('quadroz_token') || sessionStorage.getItem('quadroz_token_session') || localStorage.getItem('mangahub_token')) {
+              document.getElementById('authSection')?.classList.add('hidden');
+              document.getElementById('topbar')?.classList.remove('hidden');
+              document.getElementById('contentSection')?.classList.remove('hidden');
+            }
+          } catch (e) {}
+        </script>
         <section id="discoverView" class="view">
           <div class="section-head">
             <h2>Search Manga/Comics</h2>
@@ -116,8 +137,8 @@
           </div>
           <p id="discoverRecommendationsMeta" class="discover-filter-summary">Loading recommendations...</p>
           <div id="discoverRecommendationsGrid" class="card-grid card-grid-compact"></div>
-          <p id="discoverFilterSummary" class="discover-filter-summary">0/0 items</p>
-          <div id="mangaGrid" class="card-grid"></div>
+          <p id="discoverFilterSummary" class="discover-filter-summary hidden">0/0 items</p>
+          <div id="mangaGrid" class="card-grid hidden"></div>
           <div id="discoverLoadMore" class="discover-load-more hidden"></div>
         </section>
 
@@ -189,24 +210,20 @@
                 <button id="detailsFavoriteBtn" class="btn" data-action="toggle-favorite">Favorite</button>
                 <button id="detailsLibraryBtn" class="btn" data-action="add-library">Add to library</button>
                 <button id="detailsManageCategoriesBtn" class="btn" data-action="manage-categories">Add category</button>
-                <button id="detailsConfigBtn" class="btn" data-action="open-manga-config" title="Manga Settings">Settings</button>
+                <button id="detailsConfigBtn" class="btn" data-action="open-manga-config" title="Settings">Settings</button>
                 <button id="detailsReportBtn" class="btn btn-danger" data-action="report-manga">Report</button>
-                <button id="detailsAdminToolsBtn" class="btn btn-ghost hidden" data-action="open-manga-admin-tools" title="Admin Tools">⚙️</button>
-                <button id="detailsOpenReaderBtn" class="btn btn-primary" data-action="open-reader-from-details">Open reading</button>
+                <button id="detailsOpenReaderBtn" class="btn btn-primary" data-action="open-reader-from-details">Open reader</button>
               </div>
 
               <div class="details-tools">
-                <select id="detailsSourceSelect">
-                  <option value="">Default source</option>
-                </select>
                 <select id="detailsLanguageFilter">
-                  <option value="pt-br">Portuguese (Brazil)</option>
+                  <option value="pt-br">Portuguese (BR)</option>
                   <option value="en">English</option>
                   <option value="es">Spanish</option>
                 </select>
-                <select id="detailsChapterSelect"></select>
-                <select id="detailsPageSelect"></select>
               </div>
+
+              <div id="detailsChapterList" class="chapter-list"></div>
 
               <p id="detailsChapterInfo" class="details-meta"><span class="loading-spinner hidden"></span> No chapter selected.</p>
             </div>
@@ -221,13 +238,15 @@
 
           <div class="settings-grid">
             <article class="panel">
-              <h3>Adult content protection</h3>
-              <div class="inline-tools">
-                <label class="switch">
-                  <input type="checkbox" id="settingsNsfwProtection" checked />
-                  <span class="slider"></span>
-                </label>
-                <span>Prohibit adult manga and uncategorized ones</span>
+              <h3>Adult Content Protection</h3>
+              <div class="nsfw-range-wrap">
+                <div class="nsfw-labels">
+                  <span>Safe</span>
+                  <span>Moderate</span>
+                  <span>Unrestricted</span>
+                </div>
+                <input type="range" id="settingsNsfwProtection" min="1" max="3" value="1" step="1" />
+                <p class="nsfw-description" id="nsfwDescription">Blocks all adult, ecchi and suggestive content.</p>
               </div>
             </article>
 
@@ -295,6 +314,35 @@
           </div>
         </div>
 
+        <section id="profileView" class="view hidden">
+          <div class="section-head">
+            <h2>User Profile</h2>
+            <p>Favorites, avatar photo, and profile privacy settings.</p>
+          </div>
+          <div id="profileContent" class="settings-grid"></div>
+        </section>
+
+        <div id="notificationsModal" class="modal hidden">
+          <div class="modal-card notifications-modal-card">
+            <div class="modal-head">
+              <h3>Notifications</h3>
+              <button id="notificationsCloseBtn" class="btn" data-action="notifications-close">Close</button>
+            </div>
+            <div id="notificationsCategoryTabs" class="admin-subtabs" style="padding: 0 1rem 0.5rem;">
+              <button class="tab active" data-action="notifications-filter" data-notif-tab="all">Todas</button>
+              <button class="tab" data-action="notifications-filter" data-notif-tab="new_chapter">Capítulos</button>
+              <button class="tab" data-action="notifications-filter" data-notif-tab="comment_reply">Comentários</button>
+              <button class="tab" data-action="notifications-filter" data-notif-tab="feedback_reply">Feedback</button>
+              <button class="tab hidden" id="notificationsSourcesTab" data-action="notifications-filter" data-notif-tab="source_down">Fontes</button>
+            </div>
+            <div id="notificationsList" class="modal-body notifications-list"></div>
+            <div class="modal-actions">
+              <button id="notificationsMarkReadBtn" class="btn btn-primary" data-action="notifications-mark-read">Mark all as read</button>
+              <button id="notificationsClearAllBtn" class="btn btn-danger" data-action="notifications-clear-all">Delete all</button>
+            </div>
+          </div>
+        </div>
+
         <div id="mangaCategoriesModal" class="modal hidden">
           <div class="modal-card categories-modal-card">
             <div class="modal-head">
@@ -327,10 +375,24 @@
               <div class="settings-grid">
                 <article class="panel">
                   <h3>Quick Actions</h3>
-                  <div class="inline-tools">
-                    <button class="btn btn-danger" data-action="admin-ban-manga-now">🚫 Ban Manga</button>
+                  <div class="inline-tools margin-bottom">
+                    <input type="text" id="adminMangaRenameInput" placeholder="New title..." class="form-control" />
+                    <button class="btn" data-action="admin-rename-manga">Rename</button>
                   </div>
-                </article>
+                  <label class="form-control-label" for="mangaAdminDownloadScope">Local chapter cache</label>
+                  <select id="mangaAdminDownloadScope" class="form-control margin-bottom">
+                    <option value="50">Latest 50 chapters (recommended)</option>
+                    <option value="20">Latest 20 chapters</option>
+                    <option value="100">Latest 100 chapters</option>
+                    <option value="all">All available chapters</option>
+                  </select>
+                  <p class="panel-subtitle">Saving is incremental: existing chapters and identical pages are skipped automatically.</p>
+                  <div class="inline-tools">
+                    <button id="mangaAdminDownloadBtn" class="btn btn-primary" data-action="admin-download-manga">Save New Chapters</button>
+                    <button id="mangaAdminDeleteDownloadBtn" class="btn btn-danger hidden" data-action="admin-delete-downloaded-manga">Delete Local Cache</button>
+                    <button class="btn btn-secondary" data-action="admin-merge-manga-prompt">Merge with another</button>
+                    <button class="btn btn-danger" data-action="admin-ban-manga-now">Ban Manga</button>
+                  </div>                </article>
                 <article class="panel">
                   <h3>Manga Sources</h3>
                   <p class="panel-subtitle">Remove problematic sources or re-enable blocked ones for this manga.</p>
@@ -376,12 +438,18 @@
 
         <section id="adminView" class="view hidden">
           <div class="section-head">
-            <h2>Administrative Panel</h2>
-            <p>Manage users, reports, feedback and comments.</p>
+            <div class="inline-tools" style="justify-content: space-between; width: 100%;">
+              <div>
+                <h2>Administrative Panel</h2>
+                <p>Manage users, reports, feedback, downloads, sources and comments.</p>
+              </div>
+              <button id="adminRefreshAllBtn" class="btn btn-primary" data-action="admin-refresh-all">Refresh</button>
+            </div>
           </div>
 
           <div id="adminSubTabs" class="admin-subtabs">
             <button class="tab active" data-action="admin-switch-tab" data-admin-tab="overview">Overview</button>
+            <button class="tab" data-action="admin-switch-tab" data-admin-tab="catalog">Catalog</button>
             <button class="tab" data-action="admin-switch-tab" data-admin-tab="sources">Sources</button>
             <button class="tab" data-action="admin-switch-tab" data-admin-tab="sync">Sync</button>
             <button class="tab" data-action="admin-switch-tab" data-admin-tab="reports">Reports</button>
@@ -392,35 +460,106 @@
             <button class="tab" data-action="admin-switch-tab" data-admin-tab="banned-users">Banned Users</button>
           </div>
 
+          <div id="adminLoadErrors" class="hidden"></div>
           <div class="settings-grid admin-grid">
             <article class="panel panel-full admin-panel" data-admin-panel="overview">
+              <h3>Quick Actions</h3>
+              <div class="inline-tools margin-bottom">
+                <button class="btn btn-primary" data-action="admin-run-sync">▶ Run Sync</button>
+                <button id="adminAutoUpdateToggleBtn" class="btn" data-action="admin-toggle-auto-update">Auto-Update Downloads: ON</button>
+                <button class="btn" data-action="admin-run-auto-update">⬇ Check Downloaded Updates Now</button>
+                <button class="btn" data-action="admin-clear-cache">Clear Server Cache</button>
+                <button class="btn" data-action="admin-reset-source-health">Reset Down Sources</button>
+                <button class="btn" data-action="admin-load-duplicates">Review Duplicates</button>
+                <button class="btn" data-action="admin-switch-tab" data-admin-tab="reports">Open Reports</button>
+              </div>
+              <p id="adminAutoUpdateStatus" class="panel-subtitle margin-bottom">Auto-update downloads: checking status...</p>
               <h3>Overview</h3>
               <div id="adminStats" class="stats-grid"></div>
+              <h3>System health</h3>
+              <div id="adminSystemHealth" class="stats-grid"></div>
+              <h3>Unavailable / Down Sources</h3>
+              <div id="adminDownSourcesList" class="settings-categories"></div>
+              <h3>Downloaded Mangas (Local Cache)</h3>
+              <div id="adminDownloadsList" class="settings-categories"></div>
+            </article>
+
+            <article class="panel panel-full admin-panel hidden" data-admin-panel="catalog">
+              <h3>Catalog management</h3>
+              <p class="panel-subtitle">Search records, inspect details, and review duplicate title groups.</p>
+              <div class="inline-tools admin-catalog-toolbar">
+                <input id="adminCatalogSearch" type="search" class="form-control" placeholder="Search title..." />
+                <button class="btn btn-primary" data-action="admin-search-catalog">Search</button>
+                <button class="btn" data-action="admin-load-duplicates">Review duplicates</button>
+              </div>
+              <div id="adminCatalogList" class="settings-categories"></div>
+              <div id="adminCatalogPagination" class="inline-tools"></div>
+              <div id="adminDuplicateGroups" class="settings-categories"></div>
             </article>
 
             <article class="panel panel-full admin-panel hidden" data-admin-panel="sources">
-              <h3>Manage Sources</h3>
-              
+              <h3>Gerenciar Fontes</h3>
+              <p id="adminSourcesSummary" class="panel-subtitle margin-bottom">Carregando status das fontes...</p>
+
+              <div id="adminSourcesDownAlert" class="hidden" style="border:1px solid rgba(239,68,68,0.45);background:rgba(239,68,68,0.08);border-radius:12px;padding:14px 16px;margin-bottom:16px;">
+                <div class="inline-tools" style="justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+                  <div>
+                    <h4 id="adminSourcesDownTitle" style="margin:0;color:#f87171;">Fontes Caídas</h4>
+                    <p class="panel-subtitle" style="margin:4px 0 0;">Fontes indisponíveis ou removidas do Suwayomi. Remova para manter o catálogo limpo (os dados dos usuários são preservados).</p>
+                  </div>
+                  <button class="btn btn-danger" data-action="admin-delete-all-down-sources">Remover todas as caídas</button>
+                </div>
+                <div id="adminSourcesDownList" class="settings-categories"></div>
+              </div>
+
               <div class="admin-subtabs margin-bottom">
-                <button class="tab active" id="adminShowEnabledSourcesBtn">Enabled Sources</button>
-                <button class="tab" id="adminShowAllSourcesBtn">Discover (All Suwayomi)</button>
+                <button class="tab active" id="adminShowEnabledSourcesBtn">Fontes Habilitadas</button>
+                <button class="tab" id="adminShowAllSourcesBtn">Adicionar Fontes (Suwayomi)</button>
+                <button class="tab" id="adminShowExtensionsBtn">Extensões (Mihon)</button>
               </div>
 
               <div id="adminEnabledSourcesSubPanel">
-                <p class="panel-subtitle">Active sources with manga in the local catalog.</p>
+                <div class="inline-tools margin-bottom" style="flex-wrap:wrap;gap:10px;">
+                  <input type="search" id="adminEnabledSourceSearch" class="form-control" placeholder="Filtrar fonte pelo nome..." style="max-width:260px;" />
+                  <select id="adminEnabledSourceStatusFilter" class="form-control" style="max-width:200px;">
+                    <option value="all">Status: Todas</option>
+                    <option value="up">Online</option>
+                    <option value="down">Caídas</option>
+                    <option value="unknown">Não verificadas</option>
+                  </select>
+                </div>
                 <div id="adminEnabledSourcesList" class="settings-categories">
                   <!-- Lista de fontes habilitadas -->
                 </div>
               </div>
 
               <div id="adminAllSourcesSubPanel" class="hidden">
-                <p class="panel-subtitle">All sources available in Suwayomi for enablement.</p>
+                <p class="panel-subtitle">Fontes já instaladas no Suwayomi prontas para adicionar ao Quadroz. Quer mais fontes? Instale novas na aba <strong>Extensões (Mihon)</strong>.</p>
                 <div class="inline-tools">
-                  <button id="adminFetchAllSourcesBtn" class="btn btn-primary" data-action="admin-fetch-all-sources">List all Suwayomi sources</button>
+                  <button id="adminFetchAllSourcesBtn" class="btn btn-primary" data-action="admin-fetch-all-sources">Atualizar lista do Suwayomi</button>
                 </div>
                 <div id="adminAllSourcesList" class="settings-categories margin-top">
                   <!-- Lista de todas as fontes -->
                 </div>
+              </div>
+
+              <div id="adminExtensionsSubPanel" class="hidden">
+                <p class="panel-subtitle">Catálogo oficial de extensões do repositório <strong>Mihon (Keiyoushi)</strong>. Ao instalar uma extensão aqui, as fontes dela aparecem automaticamente em <strong>Adicionar Fontes (Suwayomi)</strong>.</p>
+                <div class="inline-tools margin-bottom" style="flex-wrap:wrap;gap:10px;">
+                  <input type="search" id="adminExtensionsSearch" class="form-control" placeholder="Buscar extensão (ex: MangaLivre, SlimeRead...)" style="max-width:280px;" />
+                  <select id="adminExtensionsLangFilter" class="form-control" style="max-width:170px;">
+                    <option value="pt">Português (PT-BR)</option>
+                    <option value="en">Inglês (EN)</option>
+                    <option value="es">Espanhol (ES)</option>
+                    <option value="all">Multi-idioma (ALL)</option>
+                    <option value="installed">Já Instaladas</option>
+                    <option value="any">Todos os idiomas</option>
+                  </select>
+                  <label class="checkbox-label"><input type="checkbox" id="adminExtensionsShowNsfw" /> Mostrar NSFW</label>
+                  <button id="adminFetchExtensionsBtn" class="btn btn-primary">Atualizar catálogo Mihon</button>
+                </div>
+                <p id="adminExtensionsCount" class="panel-subtitle margin-bottom"></p>
+                <div id="adminExtensionsList" class="settings-categories"></div>
               </div>
             </article>
 
@@ -428,7 +567,12 @@
               <h3>Sync and Catalog Quality</h3>
               <div class="inline-tools">
                 <button id="adminRunSyncBtn" class="btn btn-primary" data-action="admin-run-sync">Run sync now</button>
+                <button id="adminStopSyncBtn" class="btn btn-danger" data-action="admin-stop-sync">Stop sync</button>
                 <button id="adminRefreshSyncStatusBtn" class="btn" data-action="admin-refresh-sync-status">Update status</button>
+                <button id="adminCleanupOrphansBtn" class="btn btn-danger" data-action="admin-cleanup-orphans">Clean orphan mangas</button>
+                <button id="adminCleanupHistoryBtn" class="btn" data-action="admin-cleanup-history">Clean old history</button>
+                <button id="adminVacuumBtn" class="btn" data-action="admin-vacuum-db">Vacuum DB</button>
+                <button id="adminMigrateNsfwBtn" class="btn" data-action="admin-migrate-nsfw">Rebuild NSFW flags</button>
               </div>
               <div id="adminSyncStatus" class="settings-categories"></div>
               <div id="adminCatalogHealth" class="stats-grid"></div>
@@ -436,6 +580,16 @@
 
             <article class="panel panel-full admin-panel hidden" data-admin-panel="reports">
               <h3>Reports</h3>
+              <div class="inline-tools margin-bottom">
+                <select id="adminReportsStatusFilter" class="form-control">
+                  <option value="all">All statuses</option>
+                  <option value="open" selected>Open</option>
+                  <option value="in_review">In review</option>
+                  <option value="resolved">Resolved</option>
+                  <option value="dismissed">Dismissed</option>
+                </select>
+                <span id="adminReportsSummary" class="panel-subtitle"></span>
+              </div>
               <div id="adminReportsList" class="settings-categories"></div>
             </article>
 
@@ -446,11 +600,19 @@
 
             <article class="panel panel-full admin-panel hidden" data-admin-panel="comments">
               <h3>Recent Comments</h3>
+              <div class="inline-tools margin-bottom">
+                <input id="adminCommentsSearch" type="search" class="form-control" placeholder="Filter by user, manga or text..." />
+                <span id="adminCommentsSummary" class="panel-subtitle"></span>
+              </div>
               <div id="adminCommentsList" class="settings-categories"></div>
             </article>
 
             <article class="panel panel-full admin-panel hidden" data-admin-panel="users">
               <h3>Users</h3>
+              <div class="inline-tools admin-catalog-toolbar">
+                <input id="adminUsersSearch" type="search" class="form-control" placeholder="Filter by username or email..." />
+                <span id="adminUsersSummary" class="panel-subtitle"></span>
+              </div>
               <div id="adminUsersList" class="settings-categories"></div>
             </article>
 
@@ -469,29 +631,56 @@
         <section id="readerView" class="view hidden reader-view">
           <div id="readerCanvas" class="reader-canvas"></div>
 
-          <button id="readerTapLeft" class="reader-zone reader-zone-left" aria-label="Previous page"></button>
-          <button id="readerTapCenter" class="reader-zone reader-zone-center" aria-label="Open options"></button>
-          <button id="readerTapRight" class="reader-zone reader-zone-right" aria-label="Next page"></button>
+          <button id="readerTapLeft" class="reader-zone reader-zone-left hidden" aria-label="Previous page"></button>
+          <button id="readerTapCenter" class="reader-zone reader-zone-center hidden" aria-label="Open options"></button>
+          <button id="readerTapRight" class="reader-zone reader-zone-right hidden" aria-label="Next page"></button>
+
+          <div id="readerFloatingBadge" class="reader-floating-badge"></div>
 
           <div id="readerOverlay" class="reader-overlay hidden">
             <div class="reader-overlay-head">
-              <div>
+              <div class="reader-overlay-title-wrap">
                 <h2 id="readerTitle">Reader</h2>
-                <p id="readerSubtitle">Touch the center to open/close controls.</p>
+                <p id="readerSubtitle">Toque no centro para abrir/fechar controles.</p>
               </div>
-              <button id="readerBackBtn" class="btn" data-action="reader-back">Back</button>
+              <div class="reader-overlay-head-actions">
+                <button id="readerFullscreenBtn" class="btn btn-icon-compact" type="button" title="Tela cheia (F)">⛶</button>
+                <button id="readerBackBtn" class="btn" data-action="reader-back">Voltar</button>
+              </div>
             </div>
 
             <div class="reader-overlay-tools">
-              <button id="readerCommentsBtn" class="btn" data-action="reader-toggle-comments">Comments</button>
-              <button id="readerBookmarkBtn" class="btn" data-action="reader-toggle-bookmark">Bookmark page</button>
-              <select id="readerModeSelect">
-                <option value="paged">One page at a time</option>
-                <option value="scroll">Vertical scroll</option>
+              <select id="readerModeSelect" title="Modo de leitura">
+                <option value="paged">Página única</option>
+                <option value="scroll">Rolagem vertical</option>
               </select>
-              <select id="readerChapterSelect"></select>
-              <select id="readerPageSelect"></select>
-              <button id="readerSaveProgress" class="btn btn-primary" data-action="reader-save-progress">Save progress</button>
+              <select id="readerFitSelect" title="Ajuste da página">
+                <option value="contain">Ajustar à tela</option>
+                <option value="width">Ajustar largura</option>
+                <option value="height">Ajustar altura</option>
+              </select>
+              <button id="readerDirectionBtn" class="btn" type="button" title="Direção de leitura">Dir: Esq → Dir</button>
+              <div class="reader-zoom-controls" aria-label="Controles de zoom">
+                <button id="readerZoomOutBtn" class="btn btn-zoom" type="button" title="Diminuir zoom (-)">−</button>
+                <button id="readerZoomResetBtn" class="btn btn-zoom-label" type="button" title="Resetar zoom (0)">100%</button>
+                <button id="readerZoomInBtn" class="btn btn-zoom" type="button" title="Aumentar zoom (+)">+</button>
+              </div>
+              <button id="readerCommentsBtn" class="btn" data-action="reader-toggle-comments">Comentários</button>
+              <button id="readerBookmarkBtn" class="btn" data-action="reader-toggle-bookmark">Marcar página</button>
+              <button id="readerSaveProgress" class="btn btn-primary" data-action="reader-save-progress">Salvar progresso</button>
+            </div>
+          </div>
+
+          <div id="readerBottomBar" class="reader-bottom-bar hidden">
+            <div class="reader-scrubber-row">
+              <span id="readerScrubberLabel" class="reader-scrubber-label">1 / 1</span>
+              <input id="readerPageSlider" class="reader-page-slider" type="range" min="1" max="1" value="1" aria-label="Navegar pelas páginas" />
+            </div>
+            <div class="reader-bottom-nav">
+              <button id="readerPrevChapterBtn" class="btn btn-nav-cap" type="button" title="Capítulo anterior ([)">◀ Cap. ant.</button>
+              <select id="readerChapterSelect" aria-label="Selecionar capítulo"></select>
+              <select id="readerPageSelect" aria-label="Selecionar página"></select>
+              <button id="readerNextChapterBtn" class="btn btn-nav-cap" type="button" title="Próximo capítulo (])">Próx. cap. ▶</button>
             </div>
           </div>
 
@@ -531,6 +720,7 @@
       </section>
     </main>
 
-    <script type="module" src="/app.js?v=20260423-02"></script>
+    <script src="/lib/dompurify.min.js"></script>
+    <script type="module" src="/app.js?v=20261213-02"></script>
   </body>
 </html>

@@ -13,3 +13,6 @@ yarn-error.log*
 server.log
 nohup.out
 *.bak*
+
+storage/
+public/.openclaude/

@@ -2,15 +2,10 @@ const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
 
-const defaultDbPath = path.join(__dirname, '..', 'mangahub.db');
-const legacyDbPath = path.join(__dirname, '..', 'quadroz.db');
+const defaultDbPath = path.join(__dirname, '..', 'quadroz.db');
 const dbPath = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
-  : fs.existsSync(defaultDbPath)
-    ? defaultDbPath
-    : fs.existsSync(legacyDbPath)
-      ? legacyDbPath
-      : defaultDbPath;
+  : defaultDbPath;
 const db = new Database(dbPath, { busyTimeout: 5000 });
 
 db.pragma('journal_mode = WAL');
@@ -102,11 +97,66 @@ function initDb() {
       status TEXT NOT NULL DEFAULT 'reading',
       current_chapter INTEGER NOT NULL DEFAULT 1,
       last_page INTEGER NOT NULL DEFAULT 1,
+      tracked_total_chapters INTEGER NOT NULL DEFAULT 0,
       source_id TEXT,
       source_name TEXT,
       source_language TEXT,
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(user_id, manga_id),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (manga_id) REFERENCES mangas(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS downloaded_mangas (
+      manga_id INTEGER PRIMARY KEY,
+      storage_key TEXT NOT NULL,
+      file_format TEXT NOT NULL DEFAULT 'webp',
+      status TEXT NOT NULL DEFAULT 'ready',
+      chapters_count INTEGER NOT NULL DEFAULT 0,
+      pages_count INTEGER NOT NULL DEFAULT 0,
+      downloaded_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_error TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (manga_id) REFERENCES mangas(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS downloaded_chapters (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      manga_id INTEGER NOT NULL,
+      chapter_id TEXT NOT NULL,
+      chapter_number REAL NOT NULL DEFAULT 0,
+      chapter_label TEXT NOT NULL DEFAULT '',
+      source_name TEXT NOT NULL DEFAULT '',
+      source_language TEXT NOT NULL DEFAULT '',
+      pages_count INTEGER NOT NULL DEFAULT 0,
+      relative_dir TEXT NOT NULL,
+      page_files_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(manga_id, chapter_id),
+      FOREIGN KEY (manga_id) REFERENCES mangas(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS downloaded_chapter_aliases (
+      manga_id INTEGER NOT NULL,
+      chapter_id TEXT NOT NULL,
+      alias_chapter_id TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (manga_id, alias_chapter_id),
+      FOREIGN KEY (manga_id, chapter_id) REFERENCES downloaded_chapters(manga_id, chapter_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS user_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      manga_id INTEGER,
+      type TEXT NOT NULL DEFAULT 'generic',
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL DEFAULT '',
+      chapter_count INTEGER NOT NULL DEFAULT 0,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      read_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (manga_id) REFERENCES mangas(id) ON DELETE CASCADE
     );
@@ -211,7 +261,7 @@ CREATE TABLE IF NOT EXISTS extension_repos (
       chapter_id TEXT NOT NULL,
       page_index INTEGER NOT NULL,
       updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (user_id, manga_id, chapter_id, page_index),
+      PRIMARY KEY (user_id, manga_id),
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (manga_id) REFERENCES mangas(id) ON DELETE CASCADE
     );
@@ -255,6 +305,15 @@ CREATE TABLE IF NOT EXISTS extension_repos (
       chapter_count INTEGER NOT NULL DEFAULT 0,
       last_checked_at TEXT NOT NULL DEFAULT (datetime('now')),
       PRIMARY KEY (manga_id, source_key),
+      FOREIGN KEY (manga_id) REFERENCES mangas(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS manga_source_overrides (
+      manga_id INTEGER NOT NULL,
+      source_id TEXT NOT NULL,
+      is_removed INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (manga_id, source_id),
       FOREIGN KEY (manga_id) REFERENCES mangas(id) ON DELETE CASCADE
     );
 
@@ -338,9 +397,18 @@ CREATE TABLE IF NOT EXISTS extension_repos (
     );
   `);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
   ensureColumn('users', 'is_admin', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('users', 'last_ip', 'TEXT');
   ensureColumn('users', 'banned_at', 'TEXT');
+  ensureColumn('users', 'avatar_file', 'TEXT');
   ensureColumn('mangas', 'normalized_title', 'TEXT');
   ensureColumn('mangas', 'publication_status', "TEXT NOT NULL DEFAULT 'unknown'");
   ensureColumn('mangas', 'source_lang', 'TEXT');
@@ -348,17 +416,65 @@ CREATE TABLE IF NOT EXISTS extension_repos (
   ensureColumn('mangas', 'sync_frozen', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('mangas', 'last_synced_at', 'TEXT');
   ensureColumn('mangas', 'is_nsfw', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('library_entries', 'tracked_total_chapters', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('library_entries', 'source_id', 'TEXT');
   ensureColumn('library_entries', 'source_name', 'TEXT');
   ensureColumn('library_entries', 'source_language', 'TEXT');
+  ensureColumn('favorites', 'tracked_total_chapters', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('favorites', 'hidden_on_profile', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('chapter_comments', 'parent_comment_id', 'INTEGER');
+  ensureColumn('downloaded_mangas', 'storage_key', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('downloaded_mangas', 'file_format', "TEXT NOT NULL DEFAULT 'webp'");
+  ensureColumn('downloaded_mangas', 'status', "TEXT NOT NULL DEFAULT 'ready'");
+  ensureColumn('downloaded_mangas', 'chapters_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('downloaded_mangas', 'pages_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('downloaded_mangas', 'downloaded_at', 'TEXT');
+  ensureColumn('downloaded_mangas', 'updated_at', 'TEXT');
+  ensureColumn('downloaded_mangas', 'last_error', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('downloaded_chapters', 'chapter_label', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('downloaded_chapters', 'source_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('downloaded_chapters', 'source_language', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('downloaded_chapters', 'pages_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('downloaded_chapters', 'relative_dir', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('downloaded_chapters', 'page_files_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('user_notifications', 'chapter_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('user_notifications', 'payload_json', "TEXT NOT NULL DEFAULT '{}'");
   ensureColumn('reading_history', 'source_id', 'TEXT');
   ensureColumn('reading_history', 'source_name', 'TEXT');
   ensureColumn('reading_history', 'source_language', 'TEXT');
   ensureColumn('content_reports', 'context', 'TEXT');
   ensureColumn('user_preferences', 'nsfw_protection', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('user_preferences', 'is_profile_private', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('page_bookmarks', 'chapter_number', 'REAL');
+  ensureColumn('page_bookmarks', 'source_id', 'TEXT');
+  db.exec(`
+    UPDATE library_entries
+    SET tracked_total_chapters = COALESCE(
+      (SELECT total_chapters FROM mangas WHERE mangas.id = library_entries.manga_id),
+      tracked_total_chapters,
+      0
+    )
+    WHERE tracked_total_chapters IS NULL OR tracked_total_chapters <= 0
+  `);
+  db.exec(`
+    UPDATE favorites
+    SET tracked_total_chapters = COALESCE(
+      (SELECT total_chapters FROM mangas WHERE mangas.id = favorites.manga_id),
+      tracked_total_chapters,
+      0
+    )
+    WHERE tracked_total_chapters IS NULL OR tracked_total_chapters <= 0
+  `);
+  db.exec(`
+    UPDATE downloaded_mangas
+    SET
+      downloaded_at = COALESCE(downloaded_at, datetime('now')),
+      updated_at = COALESCE(updated_at, datetime('now'))
+  `);
 
   db.exec('CREATE INDEX IF NOT EXISTS idx_mangas_normalized_title ON mangas(normalized_title)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_manga_categories_manga ON manga_categories(manga_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_manga_origins_manga ON manga_origins(manga_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_manga_languages_manga ON manga_languages(manga_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_manga_languages_language ON manga_languages(language)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_user_categories_user ON user_categories(user_id)');
@@ -369,6 +485,7 @@ CREATE TABLE IF NOT EXISTS extension_repos (
   db.exec('CREATE INDEX IF NOT EXISTS idx_page_comments_manga ON page_comments(manga_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_chapter_comments_lookup ON chapter_comments(chapter_id, created_at DESC)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_chapter_comments_user_time ON chapter_comments(user_id, created_at DESC)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_chapter_comments_parent ON chapter_comments(parent_comment_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_suwayomi_chapter_refs_updated ON suwayomi_chapter_refs(updated_at DESC)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_reading_history_user_time ON reading_history(user_id, updated_at DESC)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_reading_history_source ON reading_history(user_id, source_id, updated_at DESC)');
@@ -377,6 +494,9 @@ CREATE TABLE IF NOT EXISTS extension_repos (
   db.exec('CREATE INDEX IF NOT EXISTS idx_manga_aliases_normalized ON manga_aliases(normalized_alias)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_manga_source_cache_manga ON manga_source_cache(manga_id, last_checked_at DESC)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_manga_source_cache_lang ON manga_source_cache(source_lang, chapter_count DESC)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_downloaded_chapters_manga_number ON downloaded_chapters(manga_id, chapter_number, updated_at DESC)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_downloaded_chapter_aliases_lookup ON downloaded_chapter_aliases(alias_chapter_id, manga_id)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_manga_source_overrides_manga ON manga_source_overrides(manga_id, is_removed, source_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_manga_chapters_cache_updated ON manga_chapters_cache(updated_at DESC)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_source_health_status_time ON source_health(status, last_checked_at DESC)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_content_reports_status_time ON content_reports(status, created_at DESC)');
@@ -384,8 +504,12 @@ CREATE TABLE IF NOT EXISTS extension_repos (
   db.exec('CREATE INDEX IF NOT EXISTS idx_content_reports_reporter ON content_reports(reporter_user_id, created_at DESC)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_feedback_status_time ON feedback_messages(status, created_at DESC)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_feedback_user_time ON feedback_messages(user_id, created_at DESC)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_user_notifications_user_time ON user_notifications(user_id, created_at DESC)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_user_notifications_unread ON user_notifications(user_id, read_at, created_at DESC)');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_user_notifications_unique_chapter ON user_notifications(user_id, type, manga_id, chapter_count)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_banned_mangas_manga ON banned_mangas(manga_id)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_banned_users_user ON banned_users(user_id)');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_page_bookmarks_user_manga ON page_bookmarks(user_id, manga_id)');
 
   ensureColumn('users', 'is_owner', 'INTEGER NOT NULL DEFAULT 0');
 }
